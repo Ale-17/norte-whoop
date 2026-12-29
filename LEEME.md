@@ -1,6 +1,6 @@
-# Servidor de WHOOP para Norte
+# Servidor de Norte
 
-Lee WHOOP con tu permiso y se lo pasa a Norte. Probado con un WHOOP simulado; falta estrenarlo con una cuenta real.
+Lee WHOOP con tu permiso y se lo pasa a Norte. También mantiene conectados Gmail y Google Calendar.
 
 Todo se hace desde el navegador, también en el móvil. Las claves las pones tú; no las escribas en ningún chat.
 
@@ -34,6 +34,15 @@ Hasta [10 personas](https://developer.whoop.com/docs/developing/app-approval) no
 
 Vuelve a Norte y pulsa **Conectar**.
 
+### 4. Gmail y Calendar siempre al día (opcional)
+
+En Norte: Ajustes, Gmail y Google Calendar, **Conectar** o **Actualizar siempre solo**.
+
+1. En tu cliente de Google, añade la dirección que indica Norte en «URIs de redireccionamiento autorizados». Acaba en `/google/vuelta`.
+2. En Google Auth Platform, Público, pulsa **Publicar aplicación**. En pruebas, [Google corta el permiso a los 7 días](https://developers.google.com/identity/protocols/oauth2#expiration).
+3. Copia tu clave, abre la página del servidor, pega el ID, el secreto del cliente y la clave, y pulsa **Conectar Google**. Google avisa de que no ha verificado la aplicación: es la tuya.
+4. Vuelve a Norte y pulsa **Conectar**.
+
 ### Sin el botón de Cloudflare
 
 Crea un Worker, pega `worker.js`, añade una base D1 con el nombre `DB` y el secreto `NORTE_CLAVE`. Lo demás es igual.
@@ -44,11 +53,12 @@ El servidor también ofrece `/mcp` para un conector propio de Claude: nombre **W
 
 ## Qué guarda y quién lo ve
 
-- El servidor guarda solo las credenciales de WHOOP, cifradas. No guarda ni registra datos de salud, porque los [términos de WHOOP](https://developer.whoop.com/api-terms-of-use) prohíben las copias permanentes.
+- El servidor guarda solo las credenciales de WHOOP y Google, cifradas. No guarda ni registra datos de salud, porque los [términos de WHOOP](https://developer.whoop.com/api-terms-of-use) prohíben las copias permanentes.
 - Norte lee los últimos 30 días al abrirse, y otros periodos al comparar. Los tiene en memoria. No van a la base de datos, a la copia de seguridad ni al asistente de Norte. Sin conexión no se ven.
-- Los datos pasan por Cloudflare para llegar a la app. Solo los puede leer Norte, desde su dirección y con la clave.
+- El correo y el calendario van de Google a tu móvil sin pasar por el servidor. El permiso es solo de lectura.
+- Los datos de WHOOP pasan por Cloudflare para llegar a la app. Solo los puede leer Norte, desde su dirección y con la clave.
 - La dirección y la clave se guardan solo en el móvil. No van en la copia de seguridad.
-- Quien tenga tu `NORTE_CLAVE` puede leer tus datos. Si crees que se ha filtrado, cámbiala en Cloudflare. Después hay que repetir el paso 2.
+- Quien tenga tu `NORTE_CLAVE` puede leer tus datos de WHOOP y, si lo conectas, tu correo y tu calendario. Si crees que se ha filtrado, cámbiala en Cloudflare. Después hay que repetir los pasos 2 y 4.
 
 ## Actualizar el servidor
 
@@ -58,11 +68,12 @@ Cloudflare creó en tu GitHub una copia de esta carpeta. Si Norte dice «Actuali
 
 1. En Norte: Ajustes, WHOOP, **Desconectar**. Deja de leer.
 2. En `https://TU-SERVIDOR/conectar`: **Desconectar**. Retira el permiso en WHOOP y borra las credenciales.
-3. Si no lo vas a usar más, borra el Worker, la base de datos y la aplicación de WHOOP.
+3. Google: en Norte, **Desconectar**, o en `https://TU-SERVIDOR/google`.
+4. Si no lo vas a usar más, borra el Worker, la base de datos y la aplicación de WHOOP.
 
 Cloudflare permite [recuperar la base de los últimos 7 días](https://developers.cloudflare.com/d1/reference/time-travel/) en el plan gratuito. Las credenciales borradas siguen cifradas en ese historial, pero ya no sirven si WHOOP confirmó la retirada.
 
 ## Sin comprobar
 
-- El despliegue con el botón y una cuenta real de WHOOP.
+- El permiso de Google con una cuenta real.
 - Que cada lectura quepa en los 10 ms de cálculo del plan gratuito de Cloudflare.

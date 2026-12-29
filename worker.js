@@ -1,6 +1,7 @@
-// Puente entre WHOOP y Norte para una sola persona. Cloudflare Worker sin dependencias.
+// Puente entre WHOOP, Google y Norte para una sola persona. Cloudflare Worker sin dependencias.
 //
-// Qué guarda: solo las credenciales que WHOOP emite, cifradas. Ningún dato de salud se guarda ni se registra.
+// Qué guarda: solo las credenciales que emiten WHOOP y Google, cifradas. Ningún dato de salud, correo ni evento se guarda ni se registra.
+// Con Google solo renueva el pase de una hora: Norte lee el correo y el calendario directamente, sin pasar por aquí.
 // Qué ofrece: /datos, que lee Norte desde el móvil, y dos herramientas por MCP, leer_whoop y estado. Todo pide la clave.
 //
 // Configuración en Cloudflare:
@@ -195,13 +196,17 @@ async function mcp(req, env) {
 }
 
 /* ================= Lectura desde la app ================= */
-async function data(req, raw, url) {
-  const o = req.headers.get('origin'); if (o !== NORTE) return json({ error: 'origen' }, 403);
+/** Comprueba quién llama antes de nada: solo Norte y con la clave. */
+async function door(req, raw, methods) {
+  const stop = r => ({ stop: r }), o = req.headers.get('origin'); if (o !== NORTE) return stop(json({ error: 'origen' }, 403));
   const cors = { 'access-control-allow-origin': NORTE, vary: 'origin' }, no = (e, s) => json({ error: e }, s, cors);
-  if (req.method === 'OPTIONS') return json(null, 204, { ...cors, 'access-control-allow-methods': 'GET', 'access-control-allow-headers': 'authorization', 'access-control-max-age': '86400' });
-  if (req.method !== 'GET') return no('metodo', 405);
-  if (!raw.NORTE_CLAVE || !raw.DB) return no('sin_montar', 503);
-  const auth = /^Bearer (.+)$/i.exec(req.headers.get('authorization') || '')?.[1] || ''; if (!auth || !await same(auth, raw.NORTE_CLAVE)) return no('clave', 401);
+  if (req.method === 'OPTIONS') return stop(json(null, 204, { ...cors, 'access-control-allow-methods': methods, 'access-control-allow-headers': 'authorization', 'access-control-max-age': '86400' }));
+  if (!methods.split(', ').includes(req.method)) return stop(no('metodo', 405));
+  if (!raw.NORTE_CLAVE || !raw.DB) return stop(no('sin_montar', 503));
+  const auth = /^Bearer (.+)$/i.exec(req.headers.get('authorization') || '')?.[1] || ''; return !auth || !await same(auth, raw.NORTE_CLAVE) ? stop(no('clave', 401)) : { cors, no };
+}
+async function data(req, raw, url) {
+  const gate = await door(req, raw, 'GET'); if (gate.stop) return gate.stop; const { no, cors } = gate;
   const Q = url.searchParams, n = Number(Q.get('dias') ?? 14); if (!Number.isInteger(n) || n < 1 || n > DAYS) return no('dias', 400);
   let span = null; if (Q.has('desde') || Q.has('hasta')) {
     const from = Q.get('desde') || '', to = Q.get('hasta') || '', ok = d => DATE.test(d) && Date.parse(d) && date(Date.parse(d)) === d;
@@ -211,13 +216,64 @@ async function data(req, raw, url) {
   catch (e) { if (!(e instanceof Fallo)) console.error('datos', e?.name || 'error'); return no(e instanceof Fallo ? e.code : 'whoop', 502); }
 }
 
+/* ================= Google: pases de una hora ================= */
+const GAUTH = 'https://accounts.google.com/o/oauth2/v2/auth', GTOKEN = 'https://oauth2.googleapis.com/token', GSCOPES = ['https://www.googleapis.com/auth/gmail.readonly', 'https://www.googleapis.com/auth/calendar.readonly'];
+const vault = async (env, k) => { const r = await q(env, 'get', k).first(); if (!r) return null; try { return await open(env.NORTE_CLAVE, k, r.v); } catch { return null; } };
+const lock = async (env, k, o) => q(env, 'set', k, await seal(env.NORTE_CLAVE, k, o), Date.now()).run();
+async function gpost(body) {
+  let r; try { r = await fetch(GTOKEN, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body).toString(), signal: AbortSignal.timeout(10000) }); } catch { throw new Fallo('google', ''); }
+  const t = await r.json().catch(() => null); if (r.ok && t?.access_token) return { t: t.access_token, refresh: t.refresh_token || '', until: Date.now() + (Number(t.expires_in) || 3600) * 1000, scope: String(t.scope || '') };
+  throw new Fallo(t?.error === 'invalid_grant' ? 'reconectar' : ['invalid_client', 'unauthorized_client'].includes(t?.error) ? 'config' : 'google', '');
+}
+/** El pase vigente o uno nuevo. Nunca entrega el permiso duradero. */
+async function pass(env, fresh) {
+  const g = await vault(env, 'gtokens'), a = await vault(env, 'gapp'); if (!g || !a) throw new Fallo('sin_conectar', ''); if (g.dead) throw new Fallo('reconectar', '');
+  let n = g; if (fresh || g.until - Date.now() < 5 * MIN) {
+    try { n = await gpost({ grant_type: 'refresh_token', refresh_token: g.refresh, client_id: a.id, client_secret: a.secret }); } catch (e) { if (e.code === 'reconectar') await lock(env, 'gtokens', { dead: true }); throw e; }
+    n = { ...n, refresh: n.refresh || g.refresh, scope: n.scope || g.scope }; await lock(env, 'gtokens', n);
+  }
+  return { t: n.t, until: n.until, scope: n.scope };
+}
+async function gforget(env) {
+  const g = await vault(env, 'gtokens'); await q(env, 'take', 'gtokens').first(); if (!g?.refresh) return true;
+  try { const r = await fetch('https://oauth2.googleapis.com/revoke', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: 'token=' + encodeURIComponent(g.refresh), signal: AbortSignal.timeout(10000) }); return r.ok || r.status === 400; } catch { return false; }
+}
+async function gdata(req, raw, url) {
+  const gate = await door(req, raw, 'GET, DELETE'); if (gate.stop) return gate.stop; const { no, cors } = gate;
+  try { await setup(raw); if (req.method === 'DELETE') return json({ retirado: await gforget(raw) }, 200, cors); return json(await pass(raw, url.searchParams.has('nuevo')), 200, cors); }
+  catch (e) { if (!(e instanceof Fallo)) console.error('google', e?.name || 'error'); return no(e instanceof Fallo ? e.code : 'google', e.code === 'sin_conectar' ? 409 : 502); }
+}
+const gform = (url, app, id = '') => `<form method="post" action="/google" autocomplete="off">${app ? `<label>URI de redireccionamiento</label><code>${esc(url.origin)}/google/vuelta</code>${field('i', 'id', 'ID de cliente', 'text', id)}${field('s', 'secreto', 'Secreto del cliente', 'password')}` : ''}${field('c', 'clave', 'Clave de Norte', 'password')}<button name="que" value="conectar">Conectar Google</button>${app ? '' : '<button class="b" name="que" value="desconectar">Desconectar</button><p><a href="/google?app">Cambiar el cliente de Google</a></p>'}</form>`;
+const CID = /^\d+-[\w-]+\.apps\.googleusercontent\.com$/, GCOOKIE = '__Host-norte-g';
+async function google(req, env, url) {
+  const a = await vault(env, 'gapp'), want = url.searchParams.get('id') || '';
+  if (req.method === 'GET') return page('Google para Norte', gform(url, !a || url.searchParams.has('app'), CID.test(want) ? want : a?.id));
+  const o = req.headers.get('origin'); if (o && o !== url.origin) return page('Petición no válida', '', 403);
+  const raw = await req.text(), f = new URLSearchParams(raw.length > 4096 ? '' : raw), id = (f.get('id') || '').trim(), secret = (f.get('secreto') || '').trim(); if (!await same(f.get('clave') || '', env.NORTE_CLAVE)) return page('La clave no es correcta', gform(url, !a || f.has('id'), CID.test(id) ? id : ''), 403);
+  if (f.get('que') === 'desconectar') return page('Google desconectado', await gforget(env) ? '' : '<p>Google no ha confirmado la retirada. Revísalo en tu cuenta de Google.</p>');
+  let app = a; if (!a || f.has('id')) { if (!CID.test(id) || !/^[\x21-\x7e]{10,256}$/.test(secret)) return page('Revisa el ID y el secreto', gform(url, true, CID.test(id) ? id : ''), 400); app = { id, secret }; await lock(env, 'gapp', app); }
+  const state = hex(random(16)), pin = hex(random(24)), now = Date.now(); await q(env, 'sweep', now).run(); await q(env, 'set', 'state:' + state, hex(await hash(pin)), now + 10 * MIN).run();
+  const u = new URL(GAUTH); Object.entries({ response_type: 'code', client_id: app.id, redirect_uri: url.origin + '/google/vuelta', scope: GSCOPES.join(' '), access_type: 'offline', prompt: 'consent', state }).forEach(([k, v]) => u.searchParams.set(k, v));
+  return page('Abriendo Google', `<p><a href="${esc(u)}">Seguir a Google</a></p>`, 200, { refresh: `0;url=${u}`, 'set-cookie': `${GCOOKIE}=${pin}; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax` });
+}
+async function gback(req, env, url) {
+  const clear = { 'set-cookie': `${GCOOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax` }, state = url.searchParams.get('state') || '', code = url.searchParams.get('code') || '', pin = cookie(req, GCOOKIE), a = await vault(env, 'gapp');
+  const s = /^[0-9a-f]{32}$/.test(state) ? await q(env, 'take', 'state:' + state).first() : null; if (!a || !s || s.t < Date.now() || !pin || s.v !== hex(await hash(pin))) return page('Este enlace ya no sirve', '<p>Empieza de nuevo.</p>' + gform(url, !a), 400, clear);
+  if (!code) return page('No has dado permiso', '<p>Google no se ha conectado.</p>' + gform(url), 400, clear);
+  let t; try { t = await gpost({ grant_type: 'authorization_code', code, client_id: a.id, client_secret: a.secret, redirect_uri: url.origin + '/google/vuelta' }); }
+  catch (e) { console.error('google vuelta', e.code || 'error'); return page('No se pudo conectar', `<p>${e.code === 'config' ? 'Google rechaza el ID o el secreto.' : 'Google no ha aceptado la conexión.'}</p>` + gform(url, e.code === 'config', a.id), 502, clear); }
+  if (!t.refresh) return page('No se pudo conectar', '<p>Google no ha dado un permiso duradero.</p>' + gform(url), 502, clear);
+  const miss = ['Gmail', 'Calendar'].filter((_, i) => !t.scope.split(' ').includes(GSCOPES[i])); if (miss.length === 2) return page('Faltan los permisos', '<p>Marca Gmail y Calendar en la ventana de Google.</p>' + gform(url), 400, clear);
+  await lock(env, 'gtokens', t); return page('Google conectado', `${miss.length ? `<p>Sin permiso para ${miss[0]}.</p>` : ''}<p><a href="${NORTE}/norte/?app">Volver a Norte</a></p>`, 200, clear);
+}
+
 /* ================= Página para dar y retirar el permiso ================= */
 const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
 const page = (title, body, status = 200, more = {}) => new Response(`<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>:root{color-scheme:light dark}body{font:17px/1.45 system-ui,sans-serif;max-width:26rem;margin:12vh auto;padding:0 22px}h1{font-size:30px;line-height:1.1;letter-spacing:-.03em}a{color:inherit}code{display:block;overflow-wrap:anywhere;user-select:all;font-size:15px}label{display:block;margin:26px 0 6px;font-weight:600}input{box-sizing:border-box;width:100%;min-height:50px;padding:0 14px;font-size:16px;border:1px solid #8a939b;border-radius:12px;background:transparent;color:inherit}button{min-height:50px;padding:0 20px;margin:16px 8px 0 0;font:600 16px system-ui;border:0;border-radius:25px;background:#d3351c;color:#fff}button.b{background:transparent;color:inherit;box-shadow:inset 0 0 0 1px #8a939b}</style><h1>${esc(title)}</h1>${body}</html>`, { status, headers: { ...SAFE, 'content-type': 'text/html; charset=utf-8', 'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`, ...more } });
-const field = (id, name, label, type) => `<label for="${id}">${label}</label><input id="${id}" name="${name}" type="${type}" required autocomplete="off" autocapitalize="off" spellcheck="false">`;
+const field = (id, name, label, type, v = '') => `<label for="${id}">${label}</label><input id="${id}" name="${name}" type="${type}" value="${esc(v)}" required autocomplete="off" autocapitalize="off" spellcheck="false">`;
 /** Con `app` pide también las credenciales de la aplicación de WHOOP. */
 const form = (url, app) => `<form method="post" action="/conectar" autocomplete="off">${app ? `<p><a href="https://developer-dashboard.whoop.com/" target="_blank" rel="noopener noreferrer">Crea tu aplicación en WHOOP</a></p><label>Redirect URL</label><code>${esc(url.origin)}/vuelta</code><label>Permisos</label><code>${SCOPES.split(' ').join('<br>')}</code>${field('i', 'id', 'Client ID', 'text')}${field('s', 'secreto', 'Client Secret', 'password')}` : ''}${field('c', 'clave', 'Clave de Norte', 'password')}<button name="que" value="conectar">Conectar WHOOP</button>${app ? '' : '<button class="b" name="que" value="desconectar">Desconectar</button><p><a href="/conectar?app">Cambiar la aplicación de WHOOP</a></p>'}</form>`;
-const COOKIE = '__Host-norte', cookie = req => (req.headers.get('cookie') || '').split(/;\s*/).find(c => c.startsWith(COOKIE + '='))?.slice(COOKIE.length + 1) || '';
+const COOKIE = '__Host-norte', cookie = (req, n = COOKIE) => (req.headers.get('cookie') || '').split(/;\s*/).find(c => c.startsWith(n + '='))?.slice(n.length + 1) || '';
 const ABC = 'abcdefghijkmnpqrstuvwxyz23456789';                  // 32 signos, para que el reparto sea uniforme
 
 async function connect(req, env, url) {
@@ -255,13 +311,13 @@ async function setup(env) { if (ready === env.DB) return; await q(env, 'init').r
 export default {
   async fetch(req, raw) {
     const url = new URL(req.url), path = url.pathname, miss = ['NORTE_CLAVE', 'DB'].filter(k => !raw[k]);
-    if (path === '/datos') { try { return await data(req, raw, url); } catch (e) { console.error('datos', e?.name || 'error'); return json({ error: 'whoop' }, 500, { 'access-control-allow-origin': NORTE, vary: 'origin' }); } }
+    if (path === '/datos' || path === '/google/pase') { try { return await (path === '/datos' ? data(req, raw, url) : gdata(req, raw, url)); } catch (e) { console.error('datos', e?.name || 'error'); return json({ error: 'whoop' }, 500, { 'access-control-allow-origin': NORTE, vary: 'origin' }); } }
     if (miss.length && (path !== '/mcp' || !raw.NORTE_CLAVE)) return page('Falta configurar el servidor', `<p>${miss.join(', ')}</p>`, 503);
     if (raw.NORTE_CLAVE.trim().length < 32) return page('La clave es demasiado corta', '<p>NORTE_CLAVE necesita 32 caracteres o más.</p>', 503);
     try {
       if (path === '/' && req.method === 'GET') return new Response(null, { status: 302, headers: { ...SAFE, location: '/conectar' } });
-      if (path !== '/mcp' && !(path === '/conectar' && ['GET', 'POST'].includes(req.method)) && !(path === '/vuelta' && req.method === 'GET')) return json({ error: 'no_encontrado' }, 404);
-      if (!miss.length) await setup(raw); const env = miss.length ? raw : await withApp(raw);
+      if (path !== '/mcp' && !(['/conectar', '/google'].includes(path) && ['GET', 'POST'].includes(req.method)) && !(['/vuelta', '/google/vuelta'].includes(path) && req.method === 'GET')) return json({ error: 'no_encontrado' }, 404);
+      if (!miss.length) await setup(raw); if (path === '/google') return await google(req, raw, url); if (path === '/google/vuelta') return await gback(req, raw, url); const env = miss.length ? raw : await withApp(raw);
       if (path === '/mcp') return await mcp(req, env); if (path === '/vuelta') return await back(req, env, url);
       return req.method === 'POST' ? await connect(req, env, url) : page('WHOOP para Norte', form(url, lacks(env).length > 0 || url.searchParams.has('app')));
     } catch (e) { console.error('servidor', e instanceof Fallo ? e.code : e?.name || 'error'); return path === '/mcp' ? json({ error: 'interno' }, 500) : page('Algo ha fallado', '<p>Prueba otra vez en un momento.</p>', 500); }
