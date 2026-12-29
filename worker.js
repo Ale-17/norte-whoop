@@ -202,10 +202,12 @@ async function mcp(req, env) {
 }
 
 /* ================= Lectura desde la app ================= */
+/** Norte vive en GitHub Pages o en la misma cuenta de Cloudflare que este servidor, con el nombre «norte». */
+const home = req => { const o = req.headers.get('origin') || '', m = /^[a-z0-9-]+\.([a-z0-9-]+\.workers\.dev)$/.exec(new URL(req.url).hostname); return o === NORTE || (m && o === 'https://norte.' + m[1]) ? o : ''; };
 /** Comprueba quién llama antes de nada: solo Norte y con la clave. */
 async function door(req, raw, methods) {
-  const stop = r => ({ stop: r }), o = req.headers.get('origin'); if (o !== NORTE) return stop(json({ error: 'origen' }, 403));
-  const cors = { 'access-control-allow-origin': NORTE, vary: 'origin' }, no = (e, s) => json({ error: e }, s, cors);
+  const stop = r => ({ stop: r }), o = req.headers.get('origin'); if (!home(req)) return stop(json({ error: 'origen' }, 403));
+  const cors = { 'access-control-allow-origin': o, vary: 'origin' }, no = (e, s) => json({ error: e }, s, cors);
   if (req.method === 'OPTIONS') return stop(json(null, 204, { ...cors, 'access-control-allow-methods': methods, 'access-control-allow-headers': 'authorization', 'access-control-max-age': '86400' }));
   if (!methods.split(', ').includes(req.method)) return stop(no('metodo', 405));
   if (!raw.NORTE_CLAVE || !raw.DB) return stop(no('sin_montar', 503));
@@ -353,7 +355,7 @@ export default {
   async scheduled(ev, raw) { if (!raw.DB || !raw.NORTE_CLAVE) return; try { await setup(raw); await ring(raw); } catch (e) { console.error('avisos', e?.name || 'error'); } },
   async fetch(req, raw) {
     const url = new URL(req.url), path = url.pathname, miss = ['NORTE_CLAVE', 'DB'].filter(k => !raw[k]);
-    if (path === '/datos' || path === '/google/pase' || path === '/avisos') { try { return await (path === '/avisos' ? bells(req, raw) : path === '/datos' ? data(req, raw, url) : gdata(req, raw, url)); } catch (e) { console.error('datos', e?.name || 'error'); return json({ error: 'whoop' }, 500, { 'access-control-allow-origin': NORTE, vary: 'origin' }); } }
+    if (path === '/datos' || path === '/google/pase' || path === '/avisos') { try { return await (path === '/avisos' ? bells(req, raw) : path === '/datos' ? data(req, raw, url) : gdata(req, raw, url)); } catch (e) { console.error('datos', e?.name || 'error'); return json({ error: 'whoop' }, 500, { ...(home(req) ? { 'access-control-allow-origin': home(req) } : {}), vary: 'origin' }); } }
     if (miss.length && (path !== '/mcp' || !raw.NORTE_CLAVE)) return page('Falta configurar el servidor', `<p>${miss.join(', ')}</p>`, 503);
     if (raw.NORTE_CLAVE.trim().length < 32) return page('La clave es demasiado corta', '<p>NORTE_CLAVE necesita 32 caracteres o más.</p>', 503);
     try {
