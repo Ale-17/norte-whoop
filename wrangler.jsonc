@@ -5,5 +5,6 @@
   "workers_dev": true,
   "preview_urls": false,
   "triggers": { "crons": ["* * * * *"] },
+  "ai": { "binding": "AI" },
   "d1_databases": [{ "binding": "DB", "database_name": "norte-whoop", "database_id": "b9c74c7d-188e-4370-a68d-9c0cd9cc9b1a" }]
 }
