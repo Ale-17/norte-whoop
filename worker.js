@@ -2,6 +2,7 @@
 //
 // Qué guarda: solo las credenciales que emiten WHOOP y Google, cifradas. Ningún dato de salud, correo ni evento se guarda ni se registra.
 // Con Google solo renueva el pase de una hora: Norte lee el correo y el calendario directamente, sin pasar por aquí.
+// Para los avisos guarda, cifradas, la dirección que da el navegador y las horas. Nunca el texto.
 // Qué ofrece: /datos, que lee Norte desde el móvil, y dos herramientas por MCP, leer_whoop y estado. Todo pide la clave.
 //
 // Configuración en Cloudflare:
@@ -36,6 +37,9 @@ const SQL = {
   take: 'DELETE FROM kv WHERE k = ?1 RETURNING v, t',
   lock: "INSERT INTO kv (k, v, t) VALUES ('lock', ?1, ?2) ON CONFLICT (k) DO UPDATE SET v = excluded.v, t = excluded.t WHERE kv.t < ?3 RETURNING v",
   unlock: "DELETE FROM kv WHERE k = 'lock' AND v = ?1",
+  add: 'INSERT INTO kv (k, v, t) VALUES (?1, ?2, ?3) ON CONFLICT (k) DO NOTHING',
+  swap: 'UPDATE kv SET v = ?2, t = ?3 WHERE k = ?1 AND v = ?4 RETURNING k',
+  drop: 'DELETE FROM kv WHERE k = ?1 AND v = ?2',
   sweep: "DELETE FROM kv WHERE k LIKE 'state:%' AND t < ?1"
 };
 const q = (env, name, ...a) => { const s = env.DB.prepare(SQL[name]); return a.length ? s.bind(...a) : s; };
@@ -308,12 +312,48 @@ async function forget(env) {
   return page(had ? 'WHOOP desconectado' : 'No había nada conectado', had && !gone ? '<p>El servidor ya no tiene acceso, pero WHOOP no ha confirmado la retirada. Revísalo en tu cuenta de WHOOP.</p>' : '');
 }
 
+/* ================= Avisos ================= */
+// Guarda, cifradas, la dirección de aviso del navegador y las horas a las que despertarlo. El mensaje va vacío: el texto lo pone el móvil.
+const PUSH = /^(fcm\.googleapis\.com|updates\.push\.services\.mozilla\.com|web\.push\.apple\.com|[a-z0-9-]+\.notify\.windows\.com)$/, FAR = 4102444800000, LATE = 45 * MIN, url64 = u => b64(u).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+const place = s => { try { const u = new URL(s); return u.protocol === 'https:' && !u.port && !u.username && PUSH.test(u.hostname) && s.length < 1000 ? u : null; } catch { return null; } };
+/** Identidad del servidor ante el servicio de avisos. Se crea una vez. */
+async function ident(env) {
+  const old = await vault(env, 'vapid'); if (old) return old; const p = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const o = { pub: url64(new Uint8Array(await crypto.subtle.exportKey('raw', p.publicKey))), jwk: await crypto.subtle.exportKey('jwk', p.privateKey) }, had = await q(env, 'get', 'vapid').first();
+  if (had) await q(env, 'drop', 'vapid', had.v).run(); await q(env, 'add', 'vapid', await seal(env.NORTE_CLAVE, 'vapid', o), Date.now()).run(); return await vault(env, 'vapid') || o;
+}
+async function wake(env, to) {
+  const u = place(to), I = await ident(env); if (!u) return 410; const part = o => url64(enc.encode(JSON.stringify(o))), head = `${part({ typ: 'JWT', alg: 'ES256' })}.${part({ aud: u.origin, exp: Math.floor(Date.now() / 1000) + 3600, sub: NORTE + '/norte/' })}`;
+  const k = await crypto.subtle.importKey('jwk', I.jwk, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']), s = url64(new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, k, enc.encode(head))));
+  try { return (await fetch(u.href, { method: 'POST', headers: { authorization: `vapid t=${head}.${s}, k=${I.pub}`, ttl: '1800', urgency: 'high' }, signal: AbortSignal.timeout(10000) })).status; } catch { return 0; }
+}
+/** Cada minuto: si toca, reserva la hora antes de avisar para no repetirla. */
+async function ring(env, now = Date.now()) {
+  const r = await q(env, 'get', 'avisos').first(); if (!r || r.t > now) return; let o; try { o = await open(env.NORTE_CLAVE, 'avisos', r.v); } catch { return void await q(env, 'drop', 'avisos', r.v).run(); }
+  const due = o.horas.filter(x => x <= now), rest = o.horas.filter(x => x > now), next = await seal(env.NORTE_CLAVE, 'avisos', { ...o, horas: rest }); if (!await q(env, 'swap', 'avisos', next, rest[0] ?? FAR, r.v).first()) return;
+  const live = due.filter(x => x > now - LATE); if (!live.length) return; const c = await wake(env, o.url); if (c >= 200 && c < 300) return;
+  if (c === 404 || c === 410) return void await q(env, 'drop', 'avisos', next).run(); console.error('avisos', c);
+  await q(env, 'swap', 'avisos', await seal(env.NORTE_CLAVE, 'avisos', { ...o, horas: [...live, ...rest] }), now + 2 * MIN, next).first();
+}
+async function bells(req, raw) {
+  const gate = await door(req, raw, 'GET, PUT, POST, DELETE'); if (gate.stop) return gate.stop; const { no, cors } = gate;
+  try {
+    await setup(raw); if (req.method === 'GET') return json({ clave: (await ident(raw)).pub }, 200, cors);
+    if (req.method === 'DELETE') { await q(raw, 'take', 'avisos').first(); return json({ ok: true }, 200, cors); }
+    if (req.method === 'POST') { const o = await vault(raw, 'avisos'); if (!o) return no('sin_conectar', 409); const c = await wake(raw, o.url); if (c === 404 || c === 410) { await q(raw, 'take', 'avisos').first(); return no('caducado', 409); } return c >= 200 && c < 300 ? json({ ok: true }, 200, cors) : no('avisos', 502); }
+    const t = await req.text(); if (t.length > 8000) return no('datos', 400); let o; try { o = JSON.parse(t); } catch { return no('datos', 400); } const now = Date.now();
+    if (!place(o?.url) || !Array.isArray(o.horas) || o.horas.length > 200 || o.horas.some(x => !Number.isSafeInteger(x) || x > now + 40 * 864e5)) return no('datos', 400);
+    const horas = [...new Set(o.horas)].filter(x => x > now - MIN).sort((a, b) => a - b); await q(raw, 'set', 'avisos', await seal(raw.NORTE_CLAVE, 'avisos', { url: o.url, horas }), horas[0] ?? FAR).run(); return json({ ok: true }, 200, cors);
+  } catch (e) { console.error('avisos', e?.name || 'error'); return no('servidor', 502); }
+}
+
 let ready = null;
 async function setup(env) { if (ready === env.DB) return; await q(env, 'init').run(); ready = env.DB; }
 export default {
+  async scheduled(ev, raw) { if (!raw.DB || !raw.NORTE_CLAVE) return; try { await setup(raw); await ring(raw); } catch (e) { console.error('avisos', e?.name || 'error'); } },
   async fetch(req, raw) {
     const url = new URL(req.url), path = url.pathname, miss = ['NORTE_CLAVE', 'DB'].filter(k => !raw[k]);
-    if (path === '/datos' || path === '/google/pase') { try { return await (path === '/datos' ? data(req, raw, url) : gdata(req, raw, url)); } catch (e) { console.error('datos', e?.name || 'error'); return json({ error: 'whoop' }, 500, { 'access-control-allow-origin': NORTE, vary: 'origin' }); } }
+    if (path === '/datos' || path === '/google/pase' || path === '/avisos') { try { return await (path === '/avisos' ? bells(req, raw) : path === '/datos' ? data(req, raw, url) : gdata(req, raw, url)); } catch (e) { console.error('datos', e?.name || 'error'); return json({ error: 'whoop' }, 500, { 'access-control-allow-origin': NORTE, vary: 'origin' }); } }
     if (miss.length && (path !== '/mcp' || !raw.NORTE_CLAVE)) return page('Falta configurar el servidor', `<p>${miss.join(', ')}</p>`, 503);
     if (raw.NORTE_CLAVE.trim().length < 32) return page('La clave es demasiado corta', '<p>NORTE_CLAVE necesita 32 caracteres o más.</p>', 503);
     try {
