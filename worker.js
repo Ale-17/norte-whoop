@@ -1,0 +1,262 @@
+// Puente entre WHOOP y Norte para una sola persona. Cloudflare Worker sin dependencias.
+//
+// Qué guarda: solo las credenciales que WHOOP emite, cifradas. Ningún dato de salud se guarda ni se registra.
+// Qué ofrece: /datos, que lee Norte desde el móvil, y dos herramientas por MCP, leer_whoop y estado. Todo pide la clave.
+//
+// Configuración en Cloudflare:
+//   DB             base de datos D1
+//   NORTE_CLAVE    secreto; clave larga y aleatoria, de 32 caracteres o más
+// El Client ID y el Client Secret de WHOOP se escriben en /conectar y se guardan cifrados.
+// También valen como secretos WHOOP_ID y WHOOP_SECRETO; si están en los dos sitios, manda la página.
+
+const WHOOP = 'https://api.prod.whoop.com', API = WHOOP + '/developer/v2', TOKEN = WHOOP + '/oauth/oauth2/token';
+const SCOPES = 'offline read:recovery read:cycles read:sleep read:workout';
+const MODERN = '2026-07-28', LEGACY = ['2025-11-25', '2025-06-18', '2025-03-26'];
+const ORIGINS = new Set(['https://claude.ai', 'https://claude.com']), NORTE = 'https://ale-17.github.io';
+const DAYS = 30, PAGES = 6, MIN = 6e4;
+const INFO = { name: 'norte-whoop', title: 'WHOOP Norte', version: '1.0.0' };
+
+/** Errores previstos. El texto llega al usuario; el código, a Norte. */
+class Fallo extends Error { constructor(code, text) { super(text); this.code = code; } }
+const TXT = {
+  sin_conectar: 'WHOOP no está conectado. Entra en la página del servidor y conéctalo.',
+  reconectar: 'El permiso de WHOOP ha caducado. Entra en la página del servidor y conéctalo otra vez.',
+  limite: 'WHOOP ha recibido demasiadas consultas. Prueba en unos minutos.',
+  whoop: 'WHOOP no responde ahora mismo.',
+  config: 'WHOOP rechaza las credenciales de la aplicación. Revisa el Client ID y el Client Secret.'
+};
+const fail = c => { throw new Fallo(c, TXT[c]); };
+
+/* ================= Base de datos ================= */
+const SQL = {
+  init: 'CREATE TABLE IF NOT EXISTS kv (k TEXT PRIMARY KEY, v TEXT NOT NULL, t INTEGER NOT NULL)',
+  get: 'SELECT v, t FROM kv WHERE k = ?1',
+  set: 'INSERT INTO kv (k, v, t) VALUES (?1, ?2, ?3) ON CONFLICT (k) DO UPDATE SET v = excluded.v, t = excluded.t',
+  take: 'DELETE FROM kv WHERE k = ?1 RETURNING v, t',
+  lock: "INSERT INTO kv (k, v, t) VALUES ('lock', ?1, ?2) ON CONFLICT (k) DO UPDATE SET v = excluded.v, t = excluded.t WHERE kv.t < ?3 RETURNING v",
+  unlock: "DELETE FROM kv WHERE k = 'lock' AND v = ?1",
+  sweep: "DELETE FROM kv WHERE k LIKE 'state:%' AND t < ?1"
+};
+const q = (env, name, ...a) => { const s = env.DB.prepare(SQL[name]); return a.length ? s.bind(...a) : s; };
+
+/* ================= Criptografía ================= */
+const enc = new TextEncoder(), dec = new TextDecoder();
+const b64 = u => btoa(String.fromCharCode(...u)), un64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const random = n => crypto.getRandomValues(new Uint8Array(n));
+const hash = async s => new Uint8Array(await crypto.subtle.digest('SHA-256', enc.encode(s)));
+const hex = u => [...u].map(x => x.toString(16).padStart(2, '0')).join('');
+/** Compara resúmenes completos, sin cortar en la primera diferencia. */
+async function same(a, b) { const [x, y] = await Promise.all([hash(String(a).trim()), hash(String(b).trim())]); let d = 0; for (let i = 0; i < x.length; i++) d |= x[i] ^ y[i]; return d === 0; }
+async function key(secret, use) {
+  const base = await crypto.subtle.importKey('raw', enc.encode(secret), 'HKDF', false, ['deriveKey']);
+  return crypto.subtle.deriveKey({ name: 'HKDF', hash: 'SHA-256', salt: enc.encode('norte-whoop'), info: enc.encode(use) }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+async function seal(secret, use, o) { const iv = random(12), c = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, await key(secret, use), enc.encode(JSON.stringify(o)))); return b64(iv) + '.' + b64(c); }
+async function open(secret, use, s) { const [iv, c] = s.split('.').map(un64); return JSON.parse(dec.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv }, await key(secret, use), c))); }
+
+/* ================= Credenciales de WHOOP ================= */
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+async function load(env) { const r = await q(env, 'get', 'tokens').first(); if (!r) return null; try { return await open(env.WHOOP_SECRETO, 'tokens', r.v); } catch { return { dead: true }; } }   // si cambió el secreto, no se puede descifrar
+const save = async (env, t) => q(env, 'set', 'tokens', await seal(env.WHOOP_SECRETO, 'tokens', t), Date.now()).run();
+/** Añade a la configuración la aplicación de WHOOP guardada desde la página. Si cambió la clave no se puede abrir, y se pide otra vez. */
+async function withApp(env) {
+  const r = await q(env, 'get', 'app').first(); let a = null; if (r) try { a = await open(env.NORTE_CLAVE, 'app', r.v); } catch { /* clave cambiada */ }
+  return { DB: env.DB, NORTE_CLAVE: env.NORTE_CLAVE, ESPERA: env.ESPERA, WHOOP_ID: a?.id || env.WHOOP_ID, WHOOP_SECRETO: a?.secret || env.WHOOP_SECRETO };
+}
+
+/** WHOOP invalida las credenciales anteriores en cada renovación: solo puede haber una en marcha. */
+async function locked(env, f) {
+  const me = hex(random(8));
+  for (let i = 0; i < 60; i++) {
+    const now = Date.now();
+    if (await q(env, 'lock', me, now + 25000, now).first()) { try { return await f(); } finally { await q(env, 'unlock', me).run(); } }
+    await sleep(env.ESPERA ?? 250);
+  }
+  fail('whoop');
+}
+async function post(body) {
+  let r; try { r = await fetch(TOKEN, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body).toString(), signal: AbortSignal.timeout(10000) }); } catch { fail('whoop'); }
+  if (r.status === 401) fail('config'); if (r.status === 429) fail('limite'); if (r.status === 400) fail('reconectar'); if (!r.ok) fail('whoop');
+  const t = await r.json().catch(() => null); if (!t?.access_token) fail('whoop');
+  return { access: t.access_token, refresh: t.refresh_token || '', exp: Date.now() + (Number(t.expires_in) || 3600) * 1000 };
+}
+const good = (t, bad) => t.exp - Date.now() > MIN && t.access !== bad;
+/** Devuelve una credencial válida. `bad` es una que WHOOP acaba de rechazar. */
+async function access(env, bad = '') {
+  const t = await load(env); if (!t) fail('sin_conectar'); if (t.dead) fail('reconectar'); if (good(t, bad)) return t.access;
+  return locked(env, async () => {
+    const u = await load(env); if (!u) fail('sin_conectar'); if (u.dead) fail('reconectar'); if (good(u, bad)) return u.access;   // otra petición ya la renovó
+    if (!u.refresh) { await save(env, { dead: true }); fail('reconectar'); }
+    try {
+      const n = await post({ grant_type: 'refresh_token', refresh_token: u.refresh, client_id: env.WHOOP_ID, client_secret: env.WHOOP_SECRETO, scope: 'offline' });
+      await save(env, { ...n, refresh: n.refresh || u.refresh }); return n.access;
+    } catch (e) { if (e.code === 'reconectar') await save(env, { dead: true }); throw e; }
+  });
+}
+
+/* ================= Lectura ================= */
+async function pull(path, token, start) {
+  const out = []; let next = '';
+  for (let i = 0; i < PAGES; i++) {
+    const u = new URL(API + path); u.searchParams.set('limit', '25'); u.searchParams.set('start', start); if (next) u.searchParams.set('nextToken', next);
+    let r; try { r = await fetch(u.toString(), { headers: { authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(15000) }); } catch { fail('whoop'); }
+    if (r.status === 401) throw new Fallo('401', ''); if (r.status === 429) fail('limite'); if (!r.ok) fail('whoop');
+    const p = await r.json().catch(() => null); if (!Array.isArray(p?.records)) fail('whoop');
+    out.push(...p.records); if (!(next = p.next_token || '')) return { list: out, cut: false };
+  }
+  return { list: out, cut: true };
+}
+const okNum = x => typeof x === 'number' && isFinite(x), round = (x, n = 0) => okNum(x) ? Math.round(x * 10 ** n) / 10 ** n : null;
+/** Fecha y hora locales según el huso que registró la pulsera. */
+function local(iso, off) {
+  const ms = Date.parse(iso || ''); if (!ms) return null; const m = /^([+-])(\d{2}):?(\d{2})$/.exec(off || ''), d = new Date(ms + (m ? (m[1] === '-' ? -1 : 1) * (+m[2] * 60 + +m[3]) * MIN : 0)).toISOString();
+  return { date: d.slice(0, 10), time: d.slice(11, 16) };
+}
+const drop = o => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== null && v !== undefined));
+/** Convierte las cuatro listas de WHOOP en días y entrenos. Lo que WHOOP no ha puntuado se omite: nunca se rellena. */
+function digest({ recovery, cycle, sleep: naps, workout }, from) {
+  const rec = new Map(recovery.map(r => [r.cycle_id, r])), days = new Map(), late = [];
+  const span = s => Date.parse(s.end) - Date.parse(s.start) || 0, scored = x => x?.score_state === 'SCORED' && x.score || null;
+  const put = (date, c, s) => {
+    const r = scored(rec.get(c.id)), z = scored(s), g = z?.stage_summary, h = ms => okNum(ms) ? round(ms / 36e5, 1) : null, L = g && [g.total_light_sleep_time_milli, g.total_slow_wave_sleep_time_milli, g.total_rem_sleep_time_milli];
+    if (days.has(date) || date < from) return;
+    const o = drop({ date, recovery: round(r?.recovery_score), rhr: round(r?.resting_heart_rate), hrv: round(r?.hrv_rmssd_milli), strain: round(scored(c)?.strain, 1), sleep: L?.every(okNum) ? h(L[0] + L[1] + L[2]) : null, sleepPerf: round(z?.sleep_performance_percentage), deep: h(g?.total_slow_wave_sleep_time_milli), rem: h(g?.total_rem_sleep_time_milli) });
+    if (Object.keys(o).length > 1) days.set(date, o);
+  };
+  for (const c of [...cycle].sort((a, b) => Date.parse(b.start) - Date.parse(a.start))) {
+    const S = naps.filter(s => !s.nap && s.cycle_id === c.id), id = rec.get(c.id)?.sleep_id, s = S.find(x => x.id === id) || S.sort((a, b) => span(b) - span(a))[0], d = s && local(s.end, s.timezone_offset);
+    d ? put(d.date, c, s) : late.push(c);                        // un ciclo sin sueño no debe tapar un día que sí lo tiene
+  }
+  for (const c of late) { const d = local(c.start, c.timezone_offset); if (d) put(d.date, c, null); }
+  const workouts = workout.map(w => {
+    const a = local(w.start, w.timezone_offset), z = scored(w), ms = span(w); if (!a || a.date < from) return null;
+    return drop({ id: String(w.id), sport: String(w.sport_name || '').slice(0, 60), date: a.date, time: a.time, min: ms > 0 ? Math.round(ms / MIN) : null, km: z?.distance_meter > 0 ? round(z.distance_meter / 1000, 2) : null, strain: round(z?.strain, 1), kcal: okNum(z?.kilojoule) ? Math.round(z.kilojoule / 4.184) : null, hrAvg: round(z?.average_heart_rate), hrMax: round(z?.max_heart_rate) });
+  }).filter(Boolean);
+  return { days: [...days.values()].sort((a, b) => a.date < b.date ? -1 : 1), workouts };
+}
+async function read(env, n) {
+  const now = Date.now(), from = new Date(now - (n - 1) * 864e5).toISOString().slice(0, 10), start = new Date(now - (n + 1) * 864e5).toISOString();
+  const all = async t => { const R = await Promise.allSettled(['/recovery', '/cycle', '/activity/sleep', '/activity/workout'].map(p => pull(p, t, start))), bad = R.filter(r => r.reason).map(r => r.reason); if (bad.length) throw bad.find(e => e.code === '401') || bad[0]; return R.map(r => r.value); };
+  let t = await access(env), R; try { R = await all(t); } catch (e) { if (e.code !== '401') throw e; t = await access(env, t); try { R = await all(t); } catch (x) { if (x.code === '401') fail('reconectar'); throw x; } }
+  const [recovery, cycle, naps, workout] = R.map(r => r.list);
+  return { ...digest({ recovery, cycle, sleep: naps, workout }, from), from, readAt: new Date(now).toISOString(), partial: R.some(r => r.cut) };
+}
+
+/* ================= MCP ================= */
+const TOOL = {
+  name: 'leer_whoop', title: 'Leer WHOOP', description: 'Lee recuperación, sueño, esfuerzo y entrenos recientes de WHOOP. No cambia nada.',
+  inputSchema: { type: 'object', properties: { dias: { type: 'integer', minimum: 1, maximum: DAYS, description: `Cuántos días hacia atrás, hasta ${DAYS}. Por defecto, 14.` } }, additionalProperties: false },
+  annotations: { title: 'Leer WHOOP', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false }
+};
+const STATUS = { name: 'estado', title: 'Estado del servidor', description: 'Dice si el servidor responde y si WHOOP está conectado. No devuelve datos de salud.', inputSchema: { type: 'object', properties: {}, additionalProperties: false }, annotations: { title: 'Estado del servidor', readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false } };
+const lacks = env => ['NORTE_CLAVE', 'WHOOP_ID', 'WHOOP_SECRETO', 'DB'].filter(k => !env[k]);
+const SAFE = { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff', 'referrer-policy': 'same-origin', 'x-robots-tag': 'noindex' };
+const json = (o, status = 200, more = {}) => new Response(o === null ? null : JSON.stringify(o), { status, headers: { ...SAFE, ...(o === null ? {} : { 'content-type': 'application/json' }), ...more } });
+const rpc = (id, code, message, status = 200, data) => json({ jsonrpc: '2.0', id: id ?? null, error: { code, message, ...(data ? { data } : {}) } }, status);
+
+async function mcp(req, env) {
+  const auth = /^Bearer (.+)$/i.exec(req.headers.get('authorization') || '')?.[1] || '';
+  if (!auth || !await same(auth.trim(), env.NORTE_CLAVE)) return json({ error: 'no_autorizado' }, 401, { 'www-authenticate': 'Bearer' });
+  const o = req.headers.get('origin'); if (o && !ORIGINS.has(o)) return json({ error: 'origen' }, 403);
+  if (req.method !== 'POST') return json({ error: 'metodo' }, 405, { allow: 'POST' });
+  const raw = await req.text(); if (raw.length > 65536) return json({ error: 'tamano' }, 413);
+  let m; try { m = JSON.parse(raw); } catch { return rpc(null, -32700, 'JSON no válido', 400); }
+  if (!m || Array.isArray(m) || m.jsonrpc !== '2.0' || typeof m.method !== 'string') return rpc(null, -32600, 'Petición no válida', 400);
+  if (m.id === undefined || m.id === null) return json(null, 202);
+
+  const ver = m.params?._meta?.['io.modelcontextprotocol/protocolVersion'], head = req.headers.get('mcp-protocol-version'), modern = ver !== undefined;
+  if (modern) {
+    if (ver !== MODERN) return rpc(m.id, -32022, 'Versión no admitida', 400, { supported: [MODERN], requested: ver });
+    const hm = req.headers.get('mcp-method'), hn = req.headers.get('mcp-name');
+    if (head !== ver || (hm && hm !== m.method) || (hn && m.method === 'tools/call' && hn !== m.params?.name)) return rpc(m.id, -32020, 'Las cabeceras no coinciden con la petición', 400);
+  } else if (m.method !== 'initialize' && head && !LEGACY.includes(head)) return rpc(m.id, -32022, 'Versión no admitida', 400, { supported: [MODERN, ...LEGACY], requested: head });
+  const ok = r => json({ jsonrpc: '2.0', id: m.id, result: modern ? { resultType: 'complete', ...r, _meta: { 'io.modelcontextprotocol/serverInfo': INFO } } : r });
+
+  switch (m.method) {
+    case 'initialize': return ok({ protocolVersion: LEGACY.includes(m.params?.protocolVersion) ? m.params.protocolVersion : LEGACY[0], capabilities: { tools: {} }, serverInfo: INFO });
+    case 'server/discover': return ok({ supportedVersions: [MODERN], capabilities: { tools: {} }, ttlMs: 36e5, cacheScope: 'private' });
+    case 'ping': return ok({});
+    case 'tools/list': return ok({ tools: [TOOL, STATUS], ...(modern ? { ttlMs: 36e5, cacheScope: 'private' } : {}) });
+    case 'tools/call': {
+      const falta = lacks(env), give = r => ok({ content: [{ type: 'text', text: JSON.stringify(r) }], structuredContent: r, isError: false });
+      if (m.params?.name === STATUS.name) { const t = falta.length ? null : await load(env); return give({ servidor: 'ok', whoop: falta.length ? 'sin_configurar' : !t ? 'sin_conectar' : t.dead ? 'reconectar' : 'conectado', falta, hora: new Date().toISOString() }); }
+      if (m.params?.name !== TOOL.name) return rpc(m.id, -32602, 'Herramienta desconocida');
+      const n = m.params.arguments?.dias ?? 14, err = (code, text) => ok({ content: [{ type: 'text', text: `${code}: ${text}` }], isError: true });
+      if (!Number.isInteger(n) || n < 1 || n > DAYS) return err('dias', `Pide entre 1 y ${DAYS} días.`);
+      if (falta.length) return err('sin_conectar', `Falta configurar WHOOP en el servidor: ${falta.join(', ')}.`);
+      try { return give(await read(env, n)); }
+      catch (e) { if (!(e instanceof Fallo)) console.error('leer_whoop', e?.name || 'error'); return e instanceof Fallo ? err(e.code, e.message) : err('whoop', TXT.whoop); }
+    }
+  }
+  return rpc(m.id, -32601, 'Método desconocido', modern ? 404 : 200);
+}
+
+/* ================= Lectura desde la app ================= */
+async function data(req, raw, url) {
+  const o = req.headers.get('origin'); if (o !== NORTE) return json({ error: 'origen' }, 403);
+  const cors = { 'access-control-allow-origin': NORTE, vary: 'origin' }, no = (e, s) => json({ error: e }, s, cors);
+  if (req.method === 'OPTIONS') return json(null, 204, { ...cors, 'access-control-allow-methods': 'GET', 'access-control-allow-headers': 'authorization', 'access-control-max-age': '86400' });
+  if (req.method !== 'GET') return no('metodo', 405);
+  if (!raw.NORTE_CLAVE || !raw.DB) return no('sin_montar', 503);
+  const auth = /^Bearer (.+)$/i.exec(req.headers.get('authorization') || '')?.[1] || ''; if (!auth || !await same(auth, raw.NORTE_CLAVE)) return no('clave', 401);
+  const n = Number(url.searchParams.get('dias') ?? 14); if (!Number.isInteger(n) || n < 1 || n > DAYS) return no('dias', 400);
+  try { await setup(raw); const env = await withApp(raw); if (lacks(env).length) return no('sin_conectar', 409); return json(await read(env, n), 200, cors); }
+  catch (e) { if (!(e instanceof Fallo)) console.error('datos', e?.name || 'error'); return no(e instanceof Fallo ? e.code : 'whoop', 502); }
+}
+
+/* ================= Página para dar y retirar el permiso ================= */
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const page = (title, body, status = 200, more = {}) => new Response(`<!DOCTYPE html><html lang="es"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>${esc(title)}</title><style>:root{color-scheme:light dark}body{font:17px/1.45 system-ui,sans-serif;max-width:26rem;margin:12vh auto;padding:0 22px}h1{font-size:30px;line-height:1.1;letter-spacing:-.03em}a{color:inherit}code{display:block;overflow-wrap:anywhere;user-select:all;font-size:15px}label{display:block;margin:26px 0 6px;font-weight:600}input{box-sizing:border-box;width:100%;min-height:50px;padding:0 14px;font-size:16px;border:1px solid #8a939b;border-radius:12px;background:transparent;color:inherit}button{min-height:50px;padding:0 20px;margin:16px 8px 0 0;font:600 16px system-ui;border:0;border-radius:25px;background:#d3351c;color:#fff}button.b{background:transparent;color:inherit;box-shadow:inset 0 0 0 1px #8a939b}</style><h1>${esc(title)}</h1>${body}</html>`, { status, headers: { ...SAFE, 'content-type': 'text/html; charset=utf-8', 'content-security-policy': `default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`, ...more } });
+const field = (id, name, label, type) => `<label for="${id}">${label}</label><input id="${id}" name="${name}" type="${type}" required autocomplete="off" autocapitalize="off" spellcheck="false">`;
+/** Con `app` pide también las credenciales de la aplicación de WHOOP. */
+const form = (url, app) => `<form method="post" action="/conectar" autocomplete="off">${app ? `<p><a href="https://developer-dashboard.whoop.com/" target="_blank" rel="noopener noreferrer">Crea tu aplicación en WHOOP</a></p><label>Redirect URL</label><code>${esc(url.origin)}/vuelta</code><label>Permisos</label><code>${SCOPES.split(' ').join('<br>')}</code>${field('i', 'id', 'Client ID', 'text')}${field('s', 'secreto', 'Client Secret', 'password')}` : ''}${field('c', 'clave', 'Clave de Norte', 'password')}<button name="que" value="conectar">Conectar WHOOP</button>${app ? '' : '<button class="b" name="que" value="desconectar">Desconectar</button><p><a href="/conectar?app">Cambiar la aplicación de WHOOP</a></p>'}</form>`;
+const COOKIE = '__Host-norte', cookie = req => (req.headers.get('cookie') || '').split(/;\s*/).find(c => c.startsWith(COOKIE + '='))?.slice(COOKIE.length + 1) || '';
+const ABC = 'abcdefghijkmnpqrstuvwxyz23456789';                  // 32 signos, para que el reparto sea uniforme
+
+async function connect(req, env, url) {
+  const o = req.headers.get('origin'), none = lacks(env).length > 0; if (o && o !== url.origin) return page('Petición no válida', '', 403);
+  const raw = await req.text(), f = new URLSearchParams(raw.length > 4096 ? '' : raw); if (!await same(f.get('clave') || '', env.NORTE_CLAVE)) return page('La clave no es correcta', form(url, none || f.has('id')), 403);
+  if (f.get('que') === 'desconectar') return forget(env);
+  if (none || f.has('id')) {
+    const id = (f.get('id') || '').trim(), secret = (f.get('secreto') || '').trim(); if (![id, secret].every(x => /^[\x21-\x7e]{8,256}$/.test(x))) return page('Revisa el Client ID y el Client Secret', form(url, true), 400);
+    await q(env, 'set', 'app', await seal(env.NORTE_CLAVE, 'app', { id, secret }), Date.now()).run(); env = { ...env, WHOOP_ID: id, WHOOP_SECRETO: secret };
+  }
+  const state = [...random(8)].map(x => ABC[x & 31]).join(''), pin = hex(random(24)), now = Date.now();   // WHOOP pide un state de ocho caracteres
+  await q(env, 'sweep', now).run(); await q(env, 'set', 'state:' + state, hex(await hash(pin)), now + 10 * MIN).run();
+  const u = new URL(WHOOP + '/oauth/oauth2/auth'); Object.entries({ response_type: 'code', client_id: env.WHOOP_ID, redirect_uri: url.origin + '/vuelta', scope: SCOPES, state }).forEach(([k, v]) => u.searchParams.set(k, v));
+  // Un enlace y no una redirección: el navegador bloquearía el formulario si WHOOP salta a otra dirección suya para iniciar sesión.
+  return page('Abriendo WHOOP', `<p><a href="${esc(u)}">Seguir a WHOOP</a></p>`, 200, { refresh: `0;url=${u}`, 'set-cookie': `${COOKIE}=${pin}; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax` });
+}
+async function back(req, env, url) {
+  const clear = { 'set-cookie': `${COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax` }, state = url.searchParams.get('state') || '', code = url.searchParams.get('code') || '', pin = cookie(req);
+  const s = /^[a-z0-9]{8}$/.test(state) ? await q(env, 'take', 'state:' + state).first() : null;      // se consume aunque falle
+  if (!s || s.t < Date.now() || !pin || s.v !== hex(await hash(pin))) return page('Este enlace ya no sirve', '<p>Empieza de nuevo.</p>' + form(url, lacks(env).length > 0), 400, clear);
+  if (!code) return page('No has dado permiso', '<p>WHOOP no se ha conectado.</p>' + form(url), 400, clear);
+  try { const t = await post({ grant_type: 'authorization_code', code, client_id: env.WHOOP_ID, client_secret: env.WHOOP_SECRETO, redirect_uri: url.origin + '/vuelta' }); if (!t.refresh) fail('whoop'); await locked(env, () => save(env, t)); }
+  catch (e) { console.error('vuelta', e instanceof Fallo ? e.code : 'error'); return page('No se pudo conectar', `<p>${esc(e.code === 'reconectar' || !(e instanceof Fallo) ? 'WHOOP no ha aceptado la conexión.' : e.message)}</p>` + form(url, e.code === 'config'), 502, clear); }
+  return page('WHOOP conectado', `<p><a href="${NORTE}/norte/?app">Volver a Norte</a></p>`, 200, clear);
+}
+async function forget(env) {
+  let gone = false;
+  try { const t = await access(env); const r = await fetch(API + '/user/access', { method: 'DELETE', headers: { authorization: 'Bearer ' + t }, signal: AbortSignal.timeout(10000) }); gone = r.status === 204 || r.status === 401; } catch { /* sin permiso que retirar o WHOOP no responde */ }
+  const had = await locked(env, () => q(env, 'take', 'tokens').first());
+  return page(had ? 'WHOOP desconectado' : 'No había nada conectado', had && !gone ? '<p>El servidor ya no tiene acceso, pero WHOOP no ha confirmado la retirada. Revísalo en tu cuenta de WHOOP.</p>' : '');
+}
+
+let ready = null;
+async function setup(env) { if (ready === env.DB) return; await q(env, 'init').run(); ready = env.DB; }
+export default {
+  async fetch(req, raw) {
+    const url = new URL(req.url), path = url.pathname, miss = ['NORTE_CLAVE', 'DB'].filter(k => !raw[k]);
+    if (path === '/datos') { try { return await data(req, raw, url); } catch (e) { console.error('datos', e?.name || 'error'); return json({ error: 'whoop' }, 500, { 'access-control-allow-origin': NORTE, vary: 'origin' }); } }
+    if (miss.length && (path !== '/mcp' || !raw.NORTE_CLAVE)) return page('Falta configurar el servidor', `<p>${miss.join(', ')}</p>`, 503);
+    if (raw.NORTE_CLAVE.trim().length < 32) return page('La clave es demasiado corta', '<p>NORTE_CLAVE necesita 32 caracteres o más.</p>', 503);
+    try {
+      if (path === '/' && req.method === 'GET') return new Response(null, { status: 302, headers: { ...SAFE, location: '/conectar' } });
+      if (path !== '/mcp' && !(path === '/conectar' && ['GET', 'POST'].includes(req.method)) && !(path === '/vuelta' && req.method === 'GET')) return json({ error: 'no_encontrado' }, 404);
+      if (!miss.length) await setup(raw); const env = miss.length ? raw : await withApp(raw);
+      if (path === '/mcp') return await mcp(req, env); if (path === '/vuelta') return await back(req, env, url);
+      return req.method === 'POST' ? await connect(req, env, url) : page('WHOOP para Norte', form(url, lacks(env).length > 0 || url.searchParams.has('app')));
+    } catch (e) { console.error('servidor', e instanceof Fallo ? e.code : e?.name || 'error'); return path === '/mcp' ? json({ error: 'interno' }, 500) : page('Algo ha fallado', '<p>Prueba otra vez en un momento.</p>', 500); }
+  }
+};

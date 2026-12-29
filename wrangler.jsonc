@@ -1,0 +1,8 @@
+{
+  "name": "norte-whoop",
+  "main": "worker.js",
+  "compatibility_date": "2026-07-30",
+  "workers_dev": true,
+  "preview_urls": false,
+  "d1_databases": [{ "binding": "DB", "database_name": "norte-whoop", "database_id": "b9c74c7d-188e-4370-a68d-9c0cd9cc9b1a" }]
+}

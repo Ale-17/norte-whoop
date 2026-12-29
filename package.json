@@ -1,0 +1,13 @@
+{
+  "name": "norte-whoop",
+  "private": true,
+  "type": "module",
+  "scripts": { "deploy": "wrangler deploy" },
+  "devDependencies": { "wrangler": "4.177.0" },
+  "cloudflare": {
+    "bindings": {
+      "NORTE_CLAVE": { "description": "La clave que copias en Norte: Ajustes, WHOOP, Conectar." },
+      "DB": { "description": "Guarda el permiso de WHOOP, cifrado." }
+    }
+  }
+}

@@ -1,0 +1,64 @@
+# Servidor de WHOOP para Norte
+
+Lee WHOOP con tu permiso y se lo pasa a Norte. Probado con un WHOOP simulado; falta estrenarlo con una cuenta real.
+
+Todo se hace desde el navegador, también en el móvil. Las claves las pones tú; no las escribas en ningún chat.
+
+## Qué necesitas
+
+- Una cuenta de Cloudflare, conectada a tu GitHub. Basta el plan gratuito.
+- Tu cuenta de WHOOP con la suscripción activa.
+
+## Puesta en marcha
+
+En Norte: Ajustes, WHOOP, **Conectar**.
+
+### 1. Crear el servidor
+
+1. Pulsa **Copiar clave** y guárdala también en tu gestor de contraseñas.
+2. Pulsa **Cloudflare**, entra y conecta tu GitHub si te lo pide. Marca como privado el repositorio que crea, si te da a elegir.
+3. En `NORTE_CLAVE`, borra lo que haya y pega la clave. Deja lo demás igual y despliega.
+4. Copia la dirección que acaba en `.workers.dev`.
+
+[![Desplegar en Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/Ale-17/norte/tree/main/servidor)
+
+### 2. Dar permiso en WHOOP
+
+1. Pega la dirección en Norte y pulsa **Abrir**.
+2. En la página del servidor, pulsa **Crea tu aplicación en WHOOP**. Copia allí la Redirect URL y marca los permisos que indica la página.
+3. Vuelve a la página del servidor, pega Client ID, Client Secret y tu clave, y pulsa **Conectar WHOOP**.
+
+Hasta [10 personas](https://developer.whoop.com/docs/developing/app-approval) no hace falta que WHOOP apruebe la aplicación.
+
+### 3. Conectar Norte
+
+Vuelve a Norte y pulsa **Conectar**.
+
+### Sin el botón de Cloudflare
+
+Crea un Worker, pega `worker.js`, añade una base D1 con el nombre `DB` y el secreto `NORTE_CLAVE`. Lo demás es igual.
+
+### Desde Claude (opcional)
+
+El servidor también ofrece `/mcp` para un conector propio de Claude: nombre **WHOOP Norte** y `NORTE_CLAVE` como **Authorization: Bearer**. El chat donde lo actives puede leer tus datos.
+
+## Qué guarda y quién lo ve
+
+- El servidor guarda solo las credenciales de WHOOP, cifradas. No guarda ni registra datos de salud, porque los [términos de WHOOP](https://developer.whoop.com/api-terms-of-use) prohíben las copias permanentes.
+- Norte lee los últimos 30 días al abrirse y los tiene en memoria. No van a la base de datos, a la copia de seguridad ni al asistente de Norte. Sin conexión no se ven.
+- Los datos pasan por Cloudflare para llegar a la app. Solo los puede leer Norte, desde su dirección y con la clave.
+- La dirección y la clave se guardan solo en el móvil. No van en la copia de seguridad.
+- Quien tenga tu `NORTE_CLAVE` puede leer tus datos. Si crees que se ha filtrado, cámbiala en Cloudflare. Después hay que repetir el paso 2.
+
+## Desconectar
+
+1. En Norte: Ajustes, WHOOP, **Desconectar**. Deja de leer.
+2. En `https://TU-SERVIDOR/conectar`: **Desconectar**. Retira el permiso en WHOOP y borra las credenciales.
+3. Si no lo vas a usar más, borra el Worker, la base de datos y la aplicación de WHOOP.
+
+Cloudflare permite [recuperar la base de los últimos 7 días](https://developers.cloudflare.com/d1/reference/time-travel/) en el plan gratuito. Las credenciales borradas siguen cifradas en ese historial, pero ya no sirven si WHOOP confirmó la retirada.
+
+## Sin comprobar
+
+- El despliegue con el botón y una cuenta real de WHOOP.
+- Que cada lectura quepa en los 10 ms de cálculo del plan gratuito de Cloudflare.
