@@ -45,10 +45,14 @@ El servidor también ofrece `/mcp` para un conector propio de Claude: nombre **W
 ## Qué guarda y quién lo ve
 
 - El servidor guarda solo las credenciales de WHOOP, cifradas. No guarda ni registra datos de salud, porque los [términos de WHOOP](https://developer.whoop.com/api-terms-of-use) prohíben las copias permanentes.
-- Norte lee los últimos 30 días al abrirse y los tiene en memoria. No van a la base de datos, a la copia de seguridad ni al asistente de Norte. Sin conexión no se ven.
+- Norte lee los últimos 30 días al abrirse, y otros periodos al comparar. Los tiene en memoria. No van a la base de datos, a la copia de seguridad ni al asistente de Norte. Sin conexión no se ven.
 - Los datos pasan por Cloudflare para llegar a la app. Solo los puede leer Norte, desde su dirección y con la clave.
 - La dirección y la clave se guardan solo en el móvil. No van en la copia de seguridad.
 - Quien tenga tu `NORTE_CLAVE` puede leer tus datos. Si crees que se ha filtrado, cámbiala en Cloudflare. Después hay que repetir el paso 2.
+
+## Actualizar el servidor
+
+Cloudflare creó en tu GitHub una copia de esta carpeta. Si Norte dice «Actualiza tu servidor», cambia allí `worker.js` por el de aquí: se despliega solo. No toques `wrangler.jsonc`, que lleva el número de tu base de datos.
 
 ## Desconectar
 

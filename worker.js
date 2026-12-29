@@ -95,10 +95,10 @@ async function access(env, bad = '') {
 }
 
 /* ================= Lectura ================= */
-async function pull(path, token, start) {
+async function pull(path, token, start, end) {
   const out = []; let next = '';
   for (let i = 0; i < PAGES; i++) {
-    const u = new URL(API + path); u.searchParams.set('limit', '25'); u.searchParams.set('start', start); if (next) u.searchParams.set('nextToken', next);
+    const u = new URL(API + path); u.searchParams.set('limit', '25'); u.searchParams.set('start', start); if (end) u.searchParams.set('end', end); if (next) u.searchParams.set('nextToken', next);
     let r; try { r = await fetch(u.toString(), { headers: { authorization: 'Bearer ' + token }, signal: AbortSignal.timeout(15000) }); } catch { fail('whoop'); }
     if (r.status === 401) throw new Fallo('401', ''); if (r.status === 429) fail('limite'); if (!r.ok) fail('whoop');
     const p = await r.json().catch(() => null); if (!Array.isArray(p?.records)) fail('whoop');
@@ -134,12 +134,15 @@ function digest({ recovery, cycle, sleep: naps, workout }, from) {
   }).filter(Boolean);
   return { days: [...days.values()].sort((a, b) => a.date < b.date ? -1 : 1), workouts };
 }
-async function read(env, n) {
-  const now = Date.now(), from = new Date(now - (n - 1) * 864e5).toISOString().slice(0, 10), start = new Date(now - (n + 1) * 864e5).toISOString();
-  const all = async t => { const R = await Promise.allSettled(['/recovery', '/cycle', '/activity/sleep', '/activity/workout'].map(p => pull(p, t, start))), bad = R.filter(r => r.reason).map(r => r.reason); if (bad.length) throw bad.find(e => e.code === '401') || bad[0]; return R.map(r => r.value); };
+const date = ms => new Date(ms).toISOString().slice(0, 10), DATE = /^20\d\d-\d\d-\d\d$/;
+/** Los últimos `n` días o, con `span`, un periodo pasado. Se pide un día de más por cada lado: una noche empieza el día anterior. */
+async function read(env, n, span) {
+  const now = Date.now(), from = span ? span.from : date(now - (n - 1) * 864e5), start = new Date(span ? Date.parse(from) - 2 * 864e5 : now - (n + 1) * 864e5).toISOString(), end = span ? new Date(Date.parse(span.to) + 2 * 864e5).toISOString() : '';
+  const all = async t => { const R = await Promise.allSettled(['/recovery', '/cycle', '/activity/sleep', '/activity/workout'].map(p => pull(p, t, start, end))), bad = R.filter(r => r.reason).map(r => r.reason); if (bad.length) throw bad.find(e => e.code === '401') || bad[0]; return R.map(r => r.value); };
   let t = await access(env), R; try { R = await all(t); } catch (e) { if (e.code !== '401') throw e; t = await access(env, t); try { R = await all(t); } catch (x) { if (x.code === '401') fail('reconectar'); throw x; } }
   const [recovery, cycle, naps, workout] = R.map(r => r.list);
-  return { ...digest({ recovery, cycle, sleep: naps, workout }, from), from, readAt: new Date(now).toISOString(), partial: R.some(r => r.cut) };
+  const D = digest({ recovery, cycle, sleep: naps, workout }, from); if (span) for (const k of ['days', 'workouts']) D[k] = D[k].filter(x => x.date <= span.to);
+  return { ...D, from, ...(span ? { to: span.to } : {}), readAt: new Date(now).toISOString(), partial: R.some(r => r.cut) };
 }
 
 /* ================= MCP ================= */
@@ -199,8 +202,12 @@ async function data(req, raw, url) {
   if (req.method !== 'GET') return no('metodo', 405);
   if (!raw.NORTE_CLAVE || !raw.DB) return no('sin_montar', 503);
   const auth = /^Bearer (.+)$/i.exec(req.headers.get('authorization') || '')?.[1] || ''; if (!auth || !await same(auth, raw.NORTE_CLAVE)) return no('clave', 401);
-  const n = Number(url.searchParams.get('dias') ?? 14); if (!Number.isInteger(n) || n < 1 || n > DAYS) return no('dias', 400);
-  try { await setup(raw); const env = await withApp(raw); if (lacks(env).length) return no('sin_conectar', 409); return json(await read(env, n), 200, cors); }
+  const Q = url.searchParams, n = Number(Q.get('dias') ?? 14); if (!Number.isInteger(n) || n < 1 || n > DAYS) return no('dias', 400);
+  let span = null; if (Q.has('desde') || Q.has('hasta')) {
+    const from = Q.get('desde') || '', to = Q.get('hasta') || '', ok = d => DATE.test(d) && Date.parse(d) && date(Date.parse(d)) === d;
+    if (!ok(from) || !ok(to) || from > to || (Date.parse(to) - Date.parse(from)) / 864e5 > DAYS) return no('dias', 400); span = { from, to };
+  }
+  try { await setup(raw); const env = await withApp(raw); if (lacks(env).length) return no('sin_conectar', 409); return json(await read(env, n, span), 200, cors); }
   catch (e) { if (!(e instanceof Fallo)) console.error('datos', e?.name || 'error'); return no(e instanceof Fallo ? e.code : 'whoop', 502); }
 }
 
