@@ -368,7 +368,7 @@ Reglas:
 - k, p, c y f: por cada 100 g de ese alimento, kilocalorías y gramos de proteína, hidratos y grasa, como en una tabla de composición. k se parece a 4p + 4c + 9f.
 - Raciones normales: plato de pasta, arroz o legumbre ya cocinado 200-350; filete 130-180; guarnición 150-200; ensalada 200; pieza de fruta 120-170; loncha 20; rebanada 30-45; cucharada 12; salsa 15-30; bebida en lata 330, caña 250, copa de vino 150.
 - Calorías por 100 g orientativas: aceite 884, mayonesa 690, salsa con mayonesa, queso o bacon 250-500, ketchup 105, queso curado 390, frutos secos 600, chocolate 550, bollería 430, embutido 440, pan 265, patatas fritas 290, pizza 265, pasta o arroz cocidos 130-155, carne magra 165-205, pescado blanco 105, legumbre cocida 115-140, fruta 40-90, verdura 20-50. Lo frito, rebozado o con nata sube; lo light o sin azúcar baja.
-- partes: si el plato es una receta (no un alimento simple ni una marca), sus ingredientes principales, aceite incluido, con los gramos ya cocinados de UNA ración. Sus gramos suman gu. Si es un alimento simple, lista vacía.
+- partes: casi siempre lista vacía. Solo para una receta casera poco conocida, de como mucho seis ingredientes principales, aceite incluido, con los gramos ya cocinados de UNA ración; sus gramos suman gu. Nunca en alimentos simples, marcas ni platos corrientes como paella, pizza o lentejas.
 - dicho: true solo si ha dicho los gramos o las unidades.
 - tags de cada comida, solo si pesan de verdad en ella: ${Object.entries(TAGS).map(([k, v]) => `${k} (${v})`).join(', ')}.
 - sin: lista de palabras del mensaje que parecen comida y no sabes qué son. Casi siempre vacía.
