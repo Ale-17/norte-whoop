@@ -58,6 +58,7 @@ El servidor también ofrece `/mcp` para un conector propio de Claude: nombre **W
 - El correo y el calendario van de Google a tu móvil sin pasar por el servidor. El permiso es solo de lectura.
 - Los datos de WHOOP pasan por Cloudflare para llegar a la app. Solo los puede leer Norte, desde su dirección y con la clave.
 - Para los avisos guarda, cifradas, la dirección que da el navegador y las horas. No sabe de qué es cada aviso: el texto está en el móvil.
+- Las copias de seguridad llegan cifradas desde el móvil. El código que las abre no pasa por el servidor. Guarda las de los siete últimos días con copia y la última de cada uno de los seis últimos meses. No llevan fotos ni lo que se lee de WHOOP. Si cambias `NORTE_CLAVE`, las copias siguen sirviendo.
 - La dirección y la clave se guardan solo en el móvil. No van en la copia de seguridad.
 - Quien tenga tu `NORTE_CLAVE` puede leer tus datos de WHOOP y, si lo conectas, tu correo y tu calendario. Si crees que se ha filtrado, cámbiala en Cloudflare. Después hay que repetir los pasos 2 y 4.
 

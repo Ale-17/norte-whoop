@@ -3,6 +3,7 @@
 // Qué guarda: solo las credenciales que emiten WHOOP y Google, cifradas. Ningún dato de salud, correo ni evento se guarda ni se registra.
 // Con Google solo renueva el pase de una hora: Norte lee el correo y el calendario directamente, sin pasar por aquí.
 // Para los avisos guarda, cifradas, la dirección que da el navegador y las horas. Nunca el texto.
+// Las copias de seguridad llegan ya cifradas desde el móvil. Su llave no pasa por aquí, así que el servidor no las puede leer.
 // La comida del día se calcula con la IA de Cloudflare y se devuelve sin guardarla.
 // Qué ofrece: /datos, que lee Norte desde el móvil, y dos herramientas por MCP, leer_whoop y estado. Todo pide la clave.
 //
@@ -42,7 +43,9 @@ const SQL = {
   add: 'INSERT INTO kv (k, v, t) VALUES (?1, ?2, ?3) ON CONFLICT (k) DO NOTHING',
   swap: 'UPDATE kv SET v = ?2, t = ?3 WHERE k = ?1 AND v = ?4 RETURNING k',
   drop: 'DELETE FROM kv WHERE k = ?1 AND v = ?2',
-  sweep: "DELETE FROM kv WHERE k LIKE 'state:%' AND t < ?1"
+  sweep: "DELETE FROM kv WHERE k LIKE 'state:%' AND t < ?1",
+  copias: "SELECT k, t, length(v) AS n FROM kv WHERE k LIKE 'copia:%' ORDER BY k DESC",
+  limpiar: "DELETE FROM kv WHERE k LIKE 'copia:%'"
 };
 const q = (env, name, ...a) => { const s = env.DB.prepare(SQL[name]); return a.length ? s.bind(...a) : s; };
 
@@ -389,13 +392,32 @@ async function tell(req, raw) {
   return no('ia', 502);
 }
 
+/* ================= Copias de seguridad ================= */
+// Un bloque cifrado por día. Quedan los siete últimos días con copia y la última de cada uno de los seis últimos meses.
+const BIG = 1.9e6, KID = /^[A-Za-z0-9_-]{12}$/;
+const surplus = keys => { const D = [...keys].sort().reverse(), M = new Map(); for (const k of D) if (!M.has(k.slice(0, 13))) M.set(k.slice(0, 13), k); const keep = new Set([...D.slice(0, 7), ...[...M.values()].slice(0, 6)]); return D.filter(k => !keep.has(k)); };
+async function copies(req, raw, url) {
+  const gate = await door(req, raw, 'GET, PUT, DELETE'); if (gate.stop) return gate.stop; const { no, cors } = gate, Q = url.searchParams, dia = Q.get('dia') || '', kid = Q.get('llave') || '';
+  try {
+    await setup(raw); const list = async () => (await q(raw, 'copias').all()).results;
+    if (req.method === 'DELETE') { await q(raw, 'limpiar').run(); return json({ ok: true }, 200, cors); }
+    if (req.method === 'GET' && !dia) return json({ copias: (await list()).map(r => ({ dia: r.k.slice(6, 16), llave: r.k.slice(17), t: r.t, n: r.n })) }, 200, cors);
+    if (!DATE.test(dia) || !Date.parse(dia) || date(Date.parse(dia)) !== dia || !KID.test(kid)) return no('datos', 400); const k = `copia:${dia}:${kid}`;
+    if (req.method === 'GET') { const r = await q(raw, 'get', k).first(); return r ? new Response(r.v, { headers: { ...SAFE, 'content-type': 'application/json', ...cors } }) : no('no_encontrado', 404); }
+    if (Math.abs(Date.parse(dia) - Date.now()) > 2 * 864e5) return no('datos', 400); if (Number(req.headers.get('content-length')) > BIG) return no('tamano', 413);
+    const v = await req.text(); if (v.length > BIG) return no('tamano', 413); if (!/^\{"v":1,"kid":"[A-Za-z0-9_-]{12}","salt":"[A-Za-z0-9+/=]+","at":\d+,"iv":"[A-Za-z0-9+/=]+","ct":"[A-Za-z0-9+/=]+"\}$/.test(v) || v.slice(14, 26) !== kid) return no('datos', 400);
+    await q(raw, 'set', k, v, Date.now()).run(); for (const x of surplus((await list()).map(r => r.k).filter(x => x.endsWith(':' + kid)))) await q(raw, 'take', x).first();
+    return json({ ok: true }, 200, cors);
+  } catch (e) { console.error('copias', e?.name || 'error'); return no('servidor', 502); }
+}
+
 let ready = null;
 async function setup(env) { if (ready === env.DB) return; await q(env, 'init').run(); ready = env.DB; }
 export default {
   async scheduled(ev, raw) { if (!raw.DB || !raw.NORTE_CLAVE) return; try { await setup(raw); await ring(raw); } catch (e) { console.error('avisos', e?.name || 'error'); } },
   async fetch(req, raw) {
     const url = new URL(req.url), path = url.pathname, miss = ['NORTE_CLAVE', 'DB'].filter(k => !raw[k]);
-    if (path === '/datos' || path === '/google/pase' || path === '/avisos' || path === '/comida' || path === '/pregunta') { try { return await (path === '/avisos' ? bells(req, raw) : path === '/comida' ? chef(req, raw) : path === '/pregunta' ? tell(req, raw) : path === '/datos' ? data(req, raw, url) : gdata(req, raw, url)); } catch (e) { console.error('datos', e?.name || 'error'); return json({ error: 'whoop' }, 500, { ...(home(req) ? { 'access-control-allow-origin': home(req) } : {}), vary: 'origin' }); } }
+    if (path === '/datos' || path === '/google/pase' || path === '/avisos' || path === '/comida' || path === '/pregunta' || path === '/copia') { try { return await (path === '/copia' ? copies(req, raw, url) : path === '/avisos' ? bells(req, raw) : path === '/comida' ? chef(req, raw) : path === '/pregunta' ? tell(req, raw) : path === '/datos' ? data(req, raw, url) : gdata(req, raw, url)); } catch (e) { console.error('datos', e?.name || 'error'); return json({ error: 'whoop' }, 500, { ...(home(req) ? { 'access-control-allow-origin': home(req) } : {}), vary: 'origin' }); } }
     if (miss.length && (path !== '/mcp' || !raw.NORTE_CLAVE)) return page('Falta configurar el servidor', `<p>${miss.join(', ')}</p>`, 503);
     if (raw.NORTE_CLAVE.trim().length < 32) return page('La clave es demasiado corta', '<p>NORTE_CLAVE necesita 32 caracteres o más.</p>', 503);
     try {
