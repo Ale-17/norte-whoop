@@ -1,6 +1,7 @@
 // Puente entre WHOOP, Google y Norte para una sola persona. Cloudflare Worker sin dependencias.
 //
 // Qué guarda: solo las credenciales que emiten WHOOP y Google, cifradas. Ningún dato de salud, correo ni evento se guarda ni se registra.
+// El permiso de WHOOP se renueva solo, cada hora, aunque nadie abra Norte.
 // Con Google solo renueva el pase de una hora: Norte lee el correo y el calendario directamente, sin pasar por aquí.
 // Para los avisos guarda, cifradas, la dirección que da el navegador y las horas. Nunca el texto.
 // Las copias de seguridad llegan ya cifradas desde el móvil. Su llave no pasa por aquí, así que el servidor no las puede leer.
@@ -43,7 +44,7 @@ const SQL = {
   add: 'INSERT INTO kv (k, v, t) VALUES (?1, ?2, ?3) ON CONFLICT (k) DO NOTHING',
   swap: 'UPDATE kv SET v = ?2, t = ?3 WHERE k = ?1 AND v = ?4 RETURNING k',
   drop: 'DELETE FROM kv WHERE k = ?1 AND v = ?2',
-  sweep: "DELETE FROM kv WHERE k LIKE 'state:%' AND t < ?1",
+  sweep: "DELETE FROM kv WHERE (k LIKE 'state:%' OR k LIKE 'pase:%') AND t < ?1",
   copias: "SELECT k, t, length(v) AS n FROM kv WHERE k LIKE 'copia:%' ORDER BY k DESC",
   limpiar: "DELETE FROM kv WHERE k LIKE 'copia:%'"
 };
@@ -71,37 +72,49 @@ const save = async (env, t) => q(env, 'set', 'tokens', await seal(env.WHOOP_SECR
 /** Añade a la configuración la aplicación de WHOOP guardada desde la página. Si cambió la clave no se puede abrir, y se pide otra vez. */
 async function withApp(env) {
   const r = await q(env, 'get', 'app').first(); let a = null; if (r) try { a = await open(env.NORTE_CLAVE, 'app', r.v); } catch { /* clave cambiada */ }
-  return { DB: env.DB, NORTE_CLAVE: env.NORTE_CLAVE, ESPERA: env.ESPERA, WHOOP_ID: a?.id || env.WHOOP_ID, WHOOP_SECRETO: a?.secret || env.WHOOP_SECRETO };
+  return { DB: env.DB, NORTE_CLAVE: env.NORTE_CLAVE, ESPERA: env.ESPERA, SIGUE: env.SIGUE, WHOOP_ID: a?.id || env.WHOOP_ID, WHOOP_SECRETO: a?.secret || env.WHOOP_SECRETO };
 }
 
 /** WHOOP invalida las credenciales anteriores en cada renovación: solo puede haber una en marcha. */
 async function locked(env, f) {
   const me = hex(random(8));
-  for (let i = 0; i < 60; i++) {
+  for (let i = 0; i < 100; i++) {
     const now = Date.now();
-    if (await q(env, 'lock', me, now + 25000, now).first()) { try { return await f(); } finally { await q(env, 'unlock', me).run(); } }
+    if (await q(env, 'lock', me, now + 30000, now).first()) { try { return await f(); } finally { await q(env, 'unlock', me).run(); } }
     await sleep(env.ESPERA ?? 250);
   }
   fail('whoop');
 }
 async function post(body) {
-  let r; try { r = await fetch(TOKEN, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body).toString(), signal: AbortSignal.timeout(10000) }); } catch { fail('whoop'); }
-  if (r.status === 401) fail('config'); if (r.status === 429) fail('limite'); if (r.status === 400) fail('reconectar'); if (!r.ok) fail('whoop');
+  let r; try { r = await fetch(TOKEN, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams(body).toString(), signal: AbortSignal.timeout(20000) }); } catch { fail('whoop'); }   // cortar pronto pierde la credencial nueva
+  if (r.status === 401) fail('config'); if (r.status === 429) fail('limite'); if (r.status === 400) fail((await r.json().catch(() => null))?.error === 'invalid_grant' ? 'reconectar' : 'dudoso'); if (!r.ok) fail('whoop');
   const t = await r.json().catch(() => null); if (!t?.access_token) fail('whoop');
   return { access: t.access_token, refresh: t.refresh_token || '', exp: Date.now() + (Number(t.expires_in) || 3600) * 1000 };
 }
-const good = (t, bad) => t.exp - Date.now() > MIN && t.access !== bad;
-/** Devuelve una credencial válida. `bad` es una que WHOOP acaba de rechazar. */
+const good = (t, bad, margin = MIN) => t.exp - Date.now() > margin && t.access !== bad;
+const EARLY = 15 * MIN, TRIES400 = 3;
+/** Cambia la credencial por otra. Si WHOOP la rechaza sin decir por qué, se guarda y se prueba dos veces más antes de darla por perdida. */
+const renew = (env, bad, margin) => locked(env, async () => {
+  const u = await load(env); if (!u) fail('sin_conectar'); if (u.dead) fail('reconectar'); if (good(u, bad, margin)) return u.access;   // otra petición ya la renovó
+  if (!u.refresh) { await save(env, { dead: true }); fail('reconectar'); }
+  if (u.again > Date.now()) fail('whoop');
+  try {
+    const n = await post({ grant_type: 'refresh_token', refresh_token: u.refresh, client_id: env.WHOOP_ID, client_secret: env.WHOOP_SECRETO, scope: 'offline' });
+    await save(env, { ...n, refresh: n.refresh || u.refresh }); return n.access;
+  } catch (e) {
+    const no = (u.no || 0) + 1; if (e.code === 'dudoso' && no < TRIES400) { await save(env, { ...u, no, again: Date.now() + 2 * MIN }); fail('whoop'); }
+    if (e.code === 'reconectar' || e.code === 'dudoso') { console.error('permiso', e.code); await save(env, { dead: true }); fail('reconectar'); } throw e;
+  }
+});
+/** Devuelve una credencial válida. `bad` es una que WHOOP acaba de rechazar. La renovación termina aunque se cierre Norte a medias. */
 async function access(env, bad = '') {
   const t = await load(env); if (!t) fail('sin_conectar'); if (t.dead) fail('reconectar'); if (good(t, bad)) return t.access;
-  return locked(env, async () => {
-    const u = await load(env); if (!u) fail('sin_conectar'); if (u.dead) fail('reconectar'); if (good(u, bad)) return u.access;   // otra petición ya la renovó
-    if (!u.refresh) { await save(env, { dead: true }); fail('reconectar'); }
-    try {
-      const n = await post({ grant_type: 'refresh_token', refresh_token: u.refresh, client_id: env.WHOOP_ID, client_secret: env.WHOOP_SECRETO, scope: 'offline' });
-      await save(env, { ...n, refresh: n.refresh || u.refresh }); return n.access;
-    } catch (e) { if (e.code === 'reconectar') await save(env, { dead: true }); throw e; }
-  });
+  const p = renew(env, bad); env.SIGUE?.(p.catch(() => {})); return p;
+}
+/** Tarea del servidor: renueva antes de que caduque, para que el permiso nunca se quede sin usar. */
+async function alive(raw) {
+  const env = await withApp(raw); if (lacks(env).length) return; const t = await load(env); if (!t || t.dead || good(t, '', EARLY)) return;
+  try { await renew(env, '', EARLY); } catch (e) { console.error('renovar', e instanceof Fallo ? e.code : e?.name || 'error'); }
 }
 
 /* ================= Lectura ================= */
@@ -299,20 +312,35 @@ async function connect(req, env, url) {
     const id = (f.get('id') || '').trim(), secret = (f.get('secreto') || '').trim(); if (![id, secret].every(x => /^[\x21-\x7e]{8,256}$/.test(x))) return page('Revisa el Client ID y el Client Secret', form(url, true), 400);
     await q(env, 'set', 'app', await seal(env.NORTE_CLAVE, 'app', { id, secret }), Date.now()).run(); env = { ...env, WHOOP_ID: id, WHOOP_SECRETO: secret };
   }
+  return begin(env, url);
+}
+/** Abre WHOOP para dar permiso. `from` es la dirección de Norte a la que se vuelve. */
+async function begin(env, url, from = NORTE) {
   const state = [...random(8)].map(x => ABC[x & 31]).join(''), pin = hex(random(24)), now = Date.now();   // WHOOP pide un state de ocho caracteres
-  await q(env, 'sweep', now).run(); await q(env, 'set', 'state:' + state, hex(await hash(pin)), now + 10 * MIN).run();
+  await q(env, 'sweep', now).run(); await q(env, 'set', 'state:' + state, hex(await hash(pin)) + ' ' + from, now + 10 * MIN).run();
   const u = new URL(WHOOP + '/oauth/oauth2/auth'); Object.entries({ response_type: 'code', client_id: env.WHOOP_ID, redirect_uri: url.origin + '/vuelta', scope: SCOPES, state }).forEach(([k, v]) => u.searchParams.set(k, v));
   // Un enlace y no una redirección: el navegador bloquearía el formulario si WHOOP salta a otra dirección suya para iniciar sesión.
   return page('Abriendo WHOOP', `<p><a href="${esc(u)}">Seguir a WHOOP</a></p>`, 200, { refresh: `0;url=${u}`, 'set-cookie': `${COOKIE}=${pin}; Path=/; Max-Age=600; Secure; HttpOnly; SameSite=Lax` });
 }
+/** Norte pide un enlace de un solo uso y dos minutos: así renovar el permiso no obliga a pegar la clave. */
+async function ticket(req, raw, url) {
+  const gate = await door(req, raw, 'POST'); if (gate.stop) return gate.stop; const { no, cors } = gate;
+  try { await setup(raw); const now = Date.now(), id = hex(random(24)); await q(raw, 'sweep', now).run(); await q(raw, 'set', 'pase:' + id, req.headers.get('origin'), now + 2 * MIN).run(); return json({ url: `${url.origin}/conectar?pase=${id}` }, 200, cors); }
+  catch (e) { console.error('permiso', e?.name || 'error'); return no('servidor', 502); }
+}
+async function entry(env, url) {
+  const id = url.searchParams.get('pase'), r = /^[0-9a-f]{48}$/.test(id) ? await q(env, 'take', 'pase:' + id).first() : null, none = lacks(env).length > 0;
+  return !r || r.t < Date.now() || none ? page('WHOOP para Norte', form(url, none)) : begin(env, url, r.v);
+}
 async function back(req, env, url) {
   const clear = { 'set-cookie': `${COOKIE}=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Lax` }, state = url.searchParams.get('state') || '', code = url.searchParams.get('code') || '', pin = cookie(req);
   const s = /^[a-z0-9]{8}$/.test(state) ? await q(env, 'take', 'state:' + state).first() : null;      // se consume aunque falle
-  if (!s || s.t < Date.now() || !pin || s.v !== hex(await hash(pin))) return page('Este enlace ya no sirve', '<p>Empieza de nuevo.</p>' + form(url, lacks(env).length > 0), 400, clear);
+  const [mark, from = NORTE] = (s?.v || '').split(' ');
+  if (!s || s.t < Date.now() || !pin || mark !== hex(await hash(pin))) return page('Este enlace ya no sirve', '<p>Empieza de nuevo.</p>' + form(url, lacks(env).length > 0), 400, clear);
   if (!code) return page('No has dado permiso', '<p>WHOOP no se ha conectado.</p>' + form(url), 400, clear);
   try { const t = await post({ grant_type: 'authorization_code', code, client_id: env.WHOOP_ID, client_secret: env.WHOOP_SECRETO, redirect_uri: url.origin + '/vuelta' }); if (!t.refresh) fail('whoop'); await locked(env, () => save(env, t)); }
-  catch (e) { console.error('vuelta', e instanceof Fallo ? e.code : 'error'); return page('No se pudo conectar', `<p>${esc(e.code === 'reconectar' || !(e instanceof Fallo) ? 'WHOOP no ha aceptado la conexión.' : e.message)}</p>` + form(url, e.code === 'config'), 502, clear); }
-  return page('WHOOP conectado', `<p><a href="${NORTE}/norte/?app">Volver a Norte</a></p>`, 200, clear);
+  catch (e) { console.error('vuelta', e instanceof Fallo ? e.code : 'error'); return page('No se pudo conectar', `<p>${esc(['reconectar', 'dudoso'].includes(e.code) || !(e instanceof Fallo) ? 'WHOOP no ha aceptado la conexión.' : e.message)}</p>` + form(url, e.code === 'config'), 502, clear); }
+  return page('WHOOP conectado', `<p><a href="${esc(from)}${from === NORTE ? '/norte' : ''}/?app">Volver a Norte</a></p>`, 200, clear);
 }
 async function forget(env) {
   let gone = false;
@@ -440,10 +468,12 @@ async function copies(req, raw, url) {
 let ready = null;
 async function setup(env) { if (ready === env.DB) return; await q(env, 'init').run(); ready = env.DB; }
 export default {
-  async scheduled(ev, raw) { if (!raw.DB || !raw.NORTE_CLAVE) return; try { await setup(raw); await ring(raw); } catch (e) { console.error('avisos', e?.name || 'error'); } },
-  async fetch(req, raw) {
+  async scheduled(ev, raw) { if (!raw.DB || !raw.NORTE_CLAVE) return; try { await setup(raw); await ring(raw); } catch (e) { console.error('avisos', e?.name || 'error'); }
+    if (new Date(ev?.scheduledTime ?? 0).getUTCMinutes() % 5 === 0) try { await alive(raw); } catch (e) { console.error('renovar', e?.name || 'error'); } },
+  async fetch(req, conf, ctx) {
+    const raw = { ...conf, SIGUE: ctx?.waitUntil ? p => ctx.waitUntil(p) : null };
     const url = new URL(req.url), path = url.pathname, miss = ['NORTE_CLAVE', 'DB'].filter(k => !raw[k]);
-    if (path === '/datos' || path === '/google/pase' || path === '/avisos' || path === '/comida' || path === '/pregunta' || path === '/copia') { try { return await (path === '/copia' ? copies(req, raw, url) : path === '/avisos' ? bells(req, raw) : path === '/comida' ? chef(req, raw) : path === '/pregunta' ? tell(req, raw) : path === '/datos' ? data(req, raw, url) : gdata(req, raw, url)); } catch (e) { console.error('datos', e?.name || 'error'); return json({ error: 'whoop' }, 500, { ...(home(req) ? { 'access-control-allow-origin': home(req) } : {}), vary: 'origin' }); } }
+    if (path === '/datos' || path === '/google/pase' || path === '/avisos' || path === '/comida' || path === '/pregunta' || path === '/copia' || path === '/permiso') { try { return await (path === '/copia' ? copies(req, raw, url) : path === '/permiso' ? ticket(req, raw, url) : path === '/avisos' ? bells(req, raw) : path === '/comida' ? chef(req, raw) : path === '/pregunta' ? tell(req, raw) : path === '/datos' ? data(req, raw, url) : gdata(req, raw, url)); } catch (e) { console.error('datos', e?.name || 'error'); return json({ error: 'whoop' }, 500, { ...(home(req) ? { 'access-control-allow-origin': home(req) } : {}), vary: 'origin' }); } }
     if (miss.length && (path !== '/mcp' || !raw.NORTE_CLAVE)) return page('Falta configurar el servidor', `<p>${miss.join(', ')}</p>`, 503);
     if (raw.NORTE_CLAVE.trim().length < 32) return page('La clave es demasiado corta', '<p>NORTE_CLAVE necesita 32 caracteres o más.</p>', 503);
     try {
@@ -451,6 +481,7 @@ export default {
       if (path !== '/mcp' && !(['/conectar', '/google'].includes(path) && ['GET', 'POST'].includes(req.method)) && !(['/vuelta', '/google/vuelta'].includes(path) && req.method === 'GET')) return json({ error: 'no_encontrado' }, 404);
       if (!miss.length) await setup(raw); if (path === '/google') return await google(req, raw, url); if (path === '/google/vuelta') return await gback(req, raw, url); const env = miss.length ? raw : await withApp(raw);
       if (path === '/mcp') return await mcp(req, env); if (path === '/vuelta') return await back(req, env, url);
+      if (req.method === 'GET' && url.searchParams.has('pase')) return await entry(env, url);
       return req.method === 'POST' ? await connect(req, env, url) : page('WHOOP para Norte', form(url, lacks(env).length > 0 || url.searchParams.has('app')));
     } catch (e) { console.error('servidor', e instanceof Fallo ? e.code : e?.name || 'error'); return path === '/mcp' ? json({ error: 'interno' }, 500) : page('Algo ha fallado', '<p>Prueba otra vez en un momento.</p>', 500); }
   }
