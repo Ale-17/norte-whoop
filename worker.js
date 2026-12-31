@@ -140,6 +140,8 @@ const drop = o => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== n
 /** El reparto que hace WHOOP de lo que había que dormir: de base, por la deuda, por el esfuerzo y lo que quitan las siestas. */
 const shares = n => { const g = k => okNum(n?.[k]) ? round(n[k] / 36e5, 2) : null; return { nBase: g('baseline_milli'), nDebt: g('need_from_sleep_debt_milli'), nLoad: g('need_from_recent_strain_milli'), nNap: g('need_from_recent_nap_milli') }; };
 const needed = n => { const L = n && ['baseline_milli', 'need_from_sleep_debt_milli', 'need_from_recent_strain_milli', 'need_from_recent_nap_milli'].map(k => n[k]), t = L?.every(okNum) ? L[0] + L[1] + L[2] + L[3] : 0; return t > 0 ? round(t / 36e5, 2) : null; };
+/** Minutos en cada zona de pulso, de la 0 a la 5. */
+const zones = q => { const L = ['zero', 'one', 'two', 'three', 'four', 'five'].map(k => q?.[`zone_${k}_milli`]); return L.every(okNum) && L.some(v => v > 0) ? L.map(v => round(v / MIN, 1)) : null; };
 /** Convierte las cuatro listas de WHOOP en días y entrenos. Lo que WHOOP no ha puntuado se omite: nunca se rellena. */
 function digest({ recovery, cycle, sleep: naps, workout }, from) {
   const rec = new Map(recovery.map(r => [r.cycle_id, r])), days = new Map(), late = [];
@@ -157,7 +159,7 @@ function digest({ recovery, cycle, sleep: naps, workout }, from) {
   for (const c of late) { const d = local(c.start, c.timezone_offset); if (d) put(d.date, c, null); }
   const workouts = workout.map(w => {
     const a = local(w.start, w.timezone_offset), z = scored(w), ms = span(w); if (!a || a.date < from) return null;
-    return drop({ id: String(w.id), sport: String(w.sport_name || '').slice(0, 60), date: a.date, time: a.time, min: ms > 0 ? Math.round(ms / MIN) : null, km: z?.distance_meter > 0 ? round(z.distance_meter / 1000, 2) : null, strain: round(z?.strain, 1), kcal: okNum(z?.kilojoule) ? Math.round(z.kilojoule / 4.184) : null, hrAvg: round(z?.average_heart_rate), hrMax: round(z?.max_heart_rate) });
+    return drop({ id: String(w.id), sport: String(w.sport_name || '').slice(0, 60), date: a.date, time: a.time, min: ms > 0 ? Math.round(ms / MIN) : null, km: z?.distance_meter > 0 ? round(z.distance_meter / 1000, 2) : null, strain: round(z?.strain, 1), kcal: okNum(z?.kilojoule) ? Math.round(z.kilojoule / 4.184) : null, hrAvg: round(z?.average_heart_rate), hrMax: round(z?.max_heart_rate), up: z?.altitude_gain_meter > 0 ? Math.round(z.altitude_gain_meter) : null, zones: zones(z?.zone_durations || z?.zone_duration) });
   }).filter(Boolean);
   return { days: [...days.values()].sort((a, b) => a.date < b.date ? -1 : 1), workouts };
 }
