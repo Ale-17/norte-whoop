@@ -124,6 +124,8 @@ function local(iso, off) {
 }
 const drop = o => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== null && v !== undefined));
 /** Horas que WHOOP calcula que hacían falta esa noche. La siesta llega en negativo. */
+/** Lo que habría que dormir sin contar la deuda, para que Norte pueda sumarla sin repetirla. */
+const plainNeed = n => { const L = n && ['baseline_milli', 'need_from_recent_strain_milli', 'need_from_recent_nap_milli'].map(k => n[k]), t = L?.every(okNum) ? L[0] + L[1] + L[2] : 0; return t > 0 ? round(t / 36e5, 2) : null; };
 const needed = n => { const L = n && ['baseline_milli', 'need_from_sleep_debt_milli', 'need_from_recent_strain_milli', 'need_from_recent_nap_milli'].map(k => n[k]), t = L?.every(okNum) ? L[0] + L[1] + L[2] + L[3] : 0; return t > 0 ? round(t / 36e5, 2) : null; };
 /** Convierte las cuatro listas de WHOOP en días y entrenos. Lo que WHOOP no ha puntuado se omite: nunca se rellena. */
 function digest({ recovery, cycle, sleep: naps, workout }, from) {
@@ -132,7 +134,7 @@ function digest({ recovery, cycle, sleep: naps, workout }, from) {
   const put = (date, c, s) => {
     const r = scored(rec.get(c.id)), z = scored(s), g = z?.stage_summary, h = ms => okNum(ms) ? round(ms / 36e5, 1) : null, L = g && [g.total_light_sleep_time_milli, g.total_slow_wave_sleep_time_milli, g.total_rem_sleep_time_milli];
     if (days.has(date) || date < from) return;
-    const o = drop({ date, recovery: round(r?.recovery_score), rhr: round(r?.resting_heart_rate), hrv: round(r?.hrv_rmssd_milli), strain: round(scored(c)?.strain, 1), steps: round(c.step_count ?? c.score?.step_count), sleep: L?.every(okNum) ? h(L[0] + L[1] + L[2]) : null, sleepPerf: round(z?.sleep_performance_percentage), deep: h(g?.total_slow_wave_sleep_time_milli), rem: h(g?.total_rem_sleep_time_milli), need: needed(z?.sleep_needed), eff: round(z?.sleep_efficiency_percentage, 1), cons: round(z?.sleep_consistency_percentage, 1) });
+    const o = drop({ date, recovery: round(r?.recovery_score), rhr: round(r?.resting_heart_rate), hrv: round(r?.hrv_rmssd_milli), strain: round(scored(c)?.strain, 1), steps: round(c.step_count ?? c.score?.step_count), sleep: L?.every(okNum) ? h(L[0] + L[1] + L[2]) : null, sleepPerf: round(z?.sleep_performance_percentage), deep: h(g?.total_slow_wave_sleep_time_milli), rem: h(g?.total_rem_sleep_time_milli), need: needed(z?.sleep_needed), base: plainNeed(z?.sleep_needed), eff: round(z?.sleep_efficiency_percentage, 1), cons: round(z?.sleep_consistency_percentage, 1) });
     if (Object.keys(o).length > 1) days.set(date, o);
   };
   for (const c of [...cycle].sort((a, b) => Date.parse(b.start) - Date.parse(a.start))) {
